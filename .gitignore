@@ -1,0 +1,17 @@
+# JavaScript dependencies and generated build files
+**/node_modules/
+web/dist/
+
+# Local environment configuration and secrets
+web/.env.local
+web/.env.*.local
+
+# Runtime database, logs, and Python cache
+backend/data/
+__pycache__/
+*.py[cod]
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
