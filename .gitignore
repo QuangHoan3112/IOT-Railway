@@ -1,6 +1,7 @@
 # JavaScript dependencies and generated build files
 **/node_modules/
 web/dist/
+web/output/playwright/
 
 # Local environment configuration and secrets
 web/.env.local

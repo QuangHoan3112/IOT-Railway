@@ -1,1159 +1,830 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import {
-  AlertTriangle,
-  CircleCheck,
-  Map,
-  Route,
-  TrainFront,
-} from 'lucide-vue-next'
-import {
-  demoSegments,
-  demoStations,
-  demoTrains,
-  findShortestRoute,
-} from '@/lib/rail-network'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
-const props = defineProps({
-  snapshot: {
-    type: Object,
-    default: () => ({ online: false, status: 'OFFLINE', sample: null }),
-  },
-})
+const state = ref(null)
+const error = ref('')
+const busy = ref(false)
+const mapViewport = ref(null)
+const mapZoom = ref(1)
+const mapOffset = ref({ x: 0, y: 0 })
+const mapPanning = ref(false)
+const selectedScenario = ref('fault-ahead')
+const selectedSection = ref('BS_TH')
+const incidentType = ref('section_closure')
+const faultDuration = ref('120')
+const selectedTrainId = ref('SE5')
 
-const mapMode = ref('schematic')
-const selectedTrainId = ref('T01')
-const originId = ref('A')
-const destinationId = ref('F')
-const manualSegmentBlocks = ref({})
-const dispatchedRoutes = ref({})
-const mapsLoading = ref(false)
-const mapsError = ref('')
-const mapElement = ref(null)
+const scenarios = [
+  { id: 'fault-ahead', label: 'Lỗi phía trước · có đường tránh' },
+  { id: 'no-bypass', label: 'Lỗi tuyến · không có đường tránh' },
+  { id: 'occupied-section', label: 'Lỗi trên đoạn đang có tàu' },
+  { id: 'single-track-meet', label: 'Xung đột hai chiều trên đoạn đơn' },
+]
 
-const googleMapsKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY?.trim() ?? ''
-const stationById = Object.fromEntries(demoStations.map((station) => [station.id, station]))
-let googleMap = null
-let googleOverlays = []
-let mapsScriptPromise = null
+let pollTimer
+let stopped = false
 
-const currentDispatch = computed(() => dispatchedRoutes.value[selectedTrainId.value] ?? null)
-const online = computed(() => Boolean(props.snapshot?.online))
-const sensorAbnormal = computed(() => online.value && props.snapshot.status === 'ABNORMAL')
-const hasManualBdOverride = computed(() => Object.hasOwn(manualSegmentBlocks.value, 'BD'))
-const sample = computed(() => online.value ? props.snapshot.sample : null)
-const ratio = computed(() => Number.isFinite(sample.value?.filtered_ratio)
-  ? sample.value.filtered_ratio
-  : 0.1427)
-const threshold = computed(() => Number.isFinite(sample.value?.threshold)
-  ? sample.value.threshold
-  : 0.45)
-
-watch(selectedTrainId, (trainId) => {
-  const train = demoTrains.find((item) => item.id === trainId)
-  if (!train) return
-  originId.value = train.origin
-  destinationId.value = train.destination
-}, { immediate: true })
-
-function isSegmentBlocked(segmentId) {
-  if (Object.hasOwn(manualSegmentBlocks.value, segmentId)) {
-    return manualSegmentBlocks.value[segmentId]
-  }
-  if (segmentId !== 'BD') return false
-  return online.value ? props.snapshot.status !== 'NORMAL' : true
-}
-
-const blockedSegmentIds = computed(() =>
-  demoSegments.filter((segment) => isSegmentBlocked(segment.id)).map((segment) => segment.id),
-)
-const reservedByOthers = computed(() =>
-  Object.entries(dispatchedRoutes.value)
-    .filter(([trainId]) => trainId !== selectedTrainId.value)
-    .flatMap(([, route]) => route.segmentIds),
-)
-const unavailableSegmentIds = computed(() => [
-  ...new Set([...blockedSegmentIds.value, ...reservedByOthers.value]),
-])
-const suggestedRoute = computed(() => findShortestRoute(
-  demoStations,
-  demoSegments,
-  originId.value,
-  destinationId.value,
-  unavailableSegmentIds.value,
+const stations = computed(() => state.value?.network?.stations ?? [])
+const stationById = computed(() => Object.fromEntries(stations.value.map((station) => [station.id, station])))
+const trains = computed(() => state.value?.trains ?? [])
+const incidents = computed(() => state.value?.incidents ?? [])
+const activeIncidents = computed(() => incidents.value.filter((incident) => incident.status === 'active'))
+const latestProposal = computed(() => [...(state.value?.proposals ?? [])].reverse().find((item) => item.status === 'pending')
+  ?? [...(state.value?.proposals ?? [])].at(-1)
+  ?? null)
+const focusedTrain = computed(() => trains.value.find((train) => train.id === selectedTrainId.value) ?? trains.value[0] ?? null)
+const proposalSegments = computed(() => new Set(
+  latestProposal.value?.plans?.flatMap((plan) => plan.segment_ids ?? []) ?? [],
 ))
-const shownRoute = computed(() => currentDispatch.value ?? suggestedRoute.value)
-const lockedCount = computed(() => blockedSegmentIds.value.length)
-const routeSegmentIds = computed(() => shownRoute.value?.segmentIds ?? [])
-const routeStationText = computed(() => shownRoute.value?.stationIds.join(' → ') ?? 'Không có tuyến khả dụng')
-const initialRoute = computed(() => findShortestRoute(
-  demoStations,
-  demoSegments,
-  originId.value,
-  destinationId.value,
-))
-const initialRouteText = computed(() => initialRoute.value?.stationIds.join(' → ') ?? 'Không có tuyến ban đầu')
-const initialRouteBlocked = computed(() => initialRoute.value?.segmentIds
-  .some((segmentId) => blockedSegmentIds.value.includes(segmentId)) ?? false)
-const selectedRouteConflict = computed(() => shownRoute.value?.segmentIds.some((segmentId) =>
-  blockedSegmentIds.value.includes(segmentId) || reservedByOthers.value.includes(segmentId),
-) ?? false)
-const routeStatusText = computed(() => {
-  if (!shownRoute.value) return 'Không tìm thấy tuyến khả dụng'
-  return selectedRouteConflict.value ? 'Có xung đột' : 'Không xung đột'
+const runningCount = computed(() => state.value?.stats?.moving_count ?? 0)
+const sensorTone = computed(() => {
+  const sensor = state.value?.sensor
+  if (!sensor?.online) return 'muted'
+  if (['ABNORMAL', 'SENSOR_ERROR', 'CLIPPED'].includes(sensor.status)) return 'danger'
+  return sensor.status === 'NORMAL' ? 'ok' : 'warn'
 })
-const routeAlertTitle = computed(() => {
-  if (sensorAbnormal.value) {
-    return isSegmentBlocked('BD')
-      ? 'Mối nối B–D bất thường'
-      : 'Mối nối bất thường · đoạn ray đang mở mô phỏng'
-  }
-  if (hasManualBdOverride.value) {
-    return isSegmentBlocked('BD')
-      ? 'Đoạn B–D khóa thủ công'
-      : 'Đoạn B–D mở thủ công trong mô phỏng'
-  }
-  if (isSegmentBlocked('BD')) {
-    return online.value
-      ? 'Đoạn B–D chưa đủ dữ liệu xác nhận'
-      : 'Mối nối B–D bất thường (dữ liệu mô phỏng)'
-  }
-  return online.value ? 'Mối nối B–D đang bình thường' : 'Đoạn B–D đang mở mô phỏng'
-})
-const routeAlertTone = computed(() => {
-  if (sensorAbnormal.value || (!online.value && !hasManualBdOverride.value)) return 'danger'
-  if (isSegmentBlocked('BD') || !online.value || props.snapshot.status !== 'NORMAL') return 'caution'
-  return 'clear'
-})
-const mapCenter = {
-  lat: 21.0285,
-  lng: 105.877,
-}
+const sourceLabel = computed(() => state.value?.data_source ?? 'Dữ liệu lịch mẫu')
+const mapTransform = computed(() => `translate(${mapOffset.value.x}px, ${mapOffset.value.y}px) scale(${mapZoom.value})`)
+const mapZoomLabel = computed(() => `${Math.round(mapZoom.value * 100)}%`)
 
-function formatDistance(value) {
-  if (!Number.isFinite(value)) return '—'
-  return `${Number(value.toFixed(1)).toLocaleString('vi-VN')} km`
-}
-
-function formatRatio(value) {
-  return Number(value).toLocaleString('vi-VN', {
-    minimumFractionDigits: 4,
-    maximumFractionDigits: 4,
+const trainMarkers = computed(() => {
+  const labels = []
+  const occupied = stations.value.map((station) => {
+    const width = Math.max(48, station.name.length * 6.4)
+    const top = station.y < 150 ? station.y - 31 : station.y + 20
+    return { left: station.x - width / 2, right: station.x + width / 2, top, bottom: top + 39 }
   })
-}
+  const labelOffsets = [
+    [0, -34], [0, 34], [104, -20], [-104, -20],
+    [104, 20], [-104, 20], [0, -68], [0, 68],
+    [0, -102], [0, 102], [160, -34], [-160, -34],
+    [160, 34], [-160, 34], [160, -72], [-160, -72],
+    [160, 72], [-160, 72],
+  ]
 
-function formatThreshold(value) {
-  return Number(value).toLocaleString('vi-VN', {
-    maximumFractionDigits: 2,
-  })
-}
+  for (const train of trains.value) {
+    const point = trainPosition(train)
+    const width = Math.max(56, Math.min(104, train.name.length * 6.5 + 18))
+    let labelX = point.x
+    let labelY = point.y - 34
+    let box = null
 
-function isReservedByOther(segmentId) {
-  return reservedByOthers.value.includes(segmentId)
-}
+    for (const [offsetX, offsetY] of labelOffsets) {
+      const x = point.x + offsetX
+      const y = point.y + offsetY
+      const candidate = { left: x - width / 2, right: x + width / 2, top: y - 13, bottom: y + 13 }
+      const inBounds = candidate.left >= 16 && candidate.right <= 1072
+        && candidate.top >= 14 && candidate.bottom <= 526
+      const collides = occupied.some((rect) => candidate.left < rect.right + 7
+        && candidate.right + 7 > rect.left
+        && candidate.top < rect.bottom + 5
+        && candidate.bottom + 5 > rect.top)
 
-function toggleSegment(segmentId) {
-  manualSegmentBlocks.value = {
-    ...manualSegmentBlocks.value,
-    [segmentId]: !isSegmentBlocked(segmentId),
-  }
-}
-
-function dispatchSelectedTrain() {
-  if (!suggestedRoute.value || currentDispatch.value) return
-  dispatchedRoutes.value = {
-    ...dispatchedRoutes.value,
-    [selectedTrainId.value]: { ...suggestedRoute.value },
-  }
-}
-
-function releaseSelectedTrain() {
-  const next = { ...dispatchedRoutes.value }
-  delete next[selectedTrainId.value]
-  dispatchedRoutes.value = next
-}
-
-function loadGoogleMaps() {
-  if (window.google?.maps) return Promise.resolve(window.google.maps)
-  if (mapsScriptPromise) return mapsScriptPromise
-  if (!googleMapsKey) {
-    return Promise.reject(new Error('Thiếu VITE_GOOGLE_MAPS_API_KEY. Hãy cấu hình key trong web/.env.local rồi khởi động lại Vite.'))
-  }
-
-  mapsScriptPromise = new Promise((resolve, reject) => {
-    const script = document.createElement('script')
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(googleMapsKey)}&v=weekly`
-    script.async = true
-    script.defer = true
-    script.onload = () => window.google?.maps
-      ? resolve(window.google.maps)
-      : reject(new Error('Google Maps chưa khởi tạo được.'))
-    script.onerror = () => reject(new Error('Không tải được Google Maps. Kiểm tra kết nối Internet và API key.'))
-    document.head.appendChild(script)
-  }).catch((error) => {
-    mapsScriptPromise = null
-    throw error
-  })
-
-  return mapsScriptPromise
-}
-
-function clearGoogleOverlays() {
-  googleOverlays.forEach((overlay) => overlay.setMap(null))
-  googleOverlays = []
-}
-
-function drawGoogleMap() {
-  if (!googleMap || !window.google?.maps) return
-  clearGoogleOverlays()
-
-  const maps = window.google.maps
-  const blocked = new Set(blockedSegmentIds.value)
-  const reserved = new Set(reservedByOthers.value)
-  const route = new Set(routeSegmentIds.value)
-
-  for (const segment of demoSegments) {
-    const from = stationById[segment.from]
-    const to = stationById[segment.to]
-    const isBlocked = blocked.has(segment.id)
-    const isReserved = reserved.has(segment.id)
-    const isSelected = route.has(segment.id)
-    const color = isBlocked
-      ? '#ff7373'
-      : isReserved
-        ? '#f97316'
-        : isSelected
-          ? '#2dd4a4'
-          : '#718096'
-
-    const line = new maps.Polyline({
-      map: googleMap,
-      path: [{ lat: from.lat, lng: from.lng }, { lat: to.lat, lng: to.lng }],
-      geodesic: true,
-      strokeColor: color,
-      strokeOpacity: isBlocked ? 0.95 : 0.9,
-      strokeWeight: isSelected ? 6 : 4,
-      ...(isBlocked ? { icons: [{
-        icon: { path: 'M 0,-1 0,1', strokeOpacity: 1, scale: 4 },
-        offset: '0',
-        repeat: '16px',
-      }] } : {}),
-    })
-    googleOverlays.push(line)
-  }
-
-  for (const station of demoStations) {
-    const marker = new maps.Marker({
-      map: googleMap,
-      position: { lat: station.lat, lng: station.lng },
-      title: station.name,
-      label: { text: station.id, color: '#ffffff', fontWeight: '700' },
-      icon: {
-        path: maps.SymbolPath.CIRCLE,
-        fillColor: '#254263',
-        fillOpacity: 1,
-        strokeColor: '#c3d0df',
-        strokeWeight: 2,
-        scale: 15,
-      },
-    })
-    googleOverlays.push(marker)
-  }
-}
-
-async function showGoogleMap() {
-  if (!googleMapsKey) {
-    mapsError.value = 'Thiếu VITE_GOOGLE_MAPS_API_KEY. Hãy cấu hình key trong web/.env.local rồi khởi động lại Vite.'
-    return
-  }
-
-  mapsLoading.value = true
-  mapsError.value = ''
-
-  try {
-    const maps = await loadGoogleMaps()
-    await nextTick()
-    if (!mapElement.value) return
-    if (!googleMap) {
-      googleMap = new maps.Map(mapElement.value, {
-        center: mapCenter,
-        zoom: 13,
-        mapTypeControl: false,
-        streetViewControl: false,
-        fullscreenControl: false,
-        clickableIcons: false,
-      })
+      if (inBounds && !collides) {
+        labelX = x
+        labelY = y
+        box = candidate
+        break
+      }
     }
-    drawGoogleMap()
-  } catch (error) {
-    mapsError.value = error instanceof Error ? error.message : 'Không thể tải Google Maps.'
+
+    if (!box) box = { left: labelX - width / 2, right: labelX + width / 2, top: labelY - 13, bottom: labelY + 13 }
+    occupied.push(box)
+    labels.push({ ...train, ...point, labelX, labelY, labelWidth: width })
+  }
+
+  return labels
+})
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    cache: 'no-store',
+    signal: AbortSignal.timeout(3000),
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...(options.headers ?? {}) },
+  })
+  const body = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    if (response.status === 404 && path.startsWith('/api/dispatch/')) {
+      throw new Error('Backend đang chạy phiên bản cũ hoặc sai thư mục. Hãy dừng tiến trình bằng Ctrl+C rồi chạy lại backend/server.py trong dự án này.')
+    }
+    throw new Error(body.error || `HTTP ${response.status}`)
+  }
+  return body
+}
+
+function setStateFromResponse(body) {
+  state.value = body.state ?? body
+}
+
+async function poll() {
+  try {
+    state.value = await api('/api/dispatch/state')
+    error.value = ''
+  } catch (caught) {
+    error.value = caught instanceof Error ? caught.message : 'Không tải được trạng thái điều độ.'
+  }
+  if (!stopped) pollTimer = window.setTimeout(poll, error.value ? 5000 : 500)
+}
+
+async function perform(path, payload) {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const body = await api(path, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    })
+    setStateFromResponse(body)
+  } catch (caught) {
+    error.value = caught instanceof Error ? caught.message : 'Thao tác không thành công.'
   } finally {
-    mapsLoading.value = false
+    busy.value = false
   }
 }
 
-watch(mapMode, (mode) => {
-  if (mode === 'google') showGoogleMap()
+function resetDemo() {
+  perform('/api/dispatch/demo/reset', { scenario_id: selectedScenario.value })
+}
+
+function control(action, speed) {
+  perform('/api/dispatch/demo/control', { action, ...(speed ? { speed } : {}) })
+}
+
+function injectFault() {
+  perform('/api/dispatch/incidents', {
+    section_id: selectedSection.value,
+    type: incidentType.value,
+    source: 'manual',
+    duration_min: faultDuration.value === 'indefinite' ? null : Number(faultDuration.value),
+  })
+}
+
+function decide(proposalId, decision) {
+  perform(`/api/dispatch/proposals/${encodeURIComponent(proposalId)}/decision`, { decision })
+}
+
+function resolveIncident(incidentId) {
+  perform(`/api/dispatch/incidents/${encodeURIComponent(incidentId)}/resolve`, {})
+}
+
+function stationName(id) {
+  return stationById.value[id]?.name ?? id
+}
+
+function formatMinutes(value) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return 'Chưa xác định'
+  return `${Math.round(value)} phút`
+}
+
+function formatDelay(value) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return 'Đang chờ phương án'
+  if (value <= 0) return 'Đúng giờ mẫu'
+  return `+${Math.round(value)} phút`
+}
+
+function trainPosition(train) {
+  const segment = state.value?.network?.segments?.find((item) => item.id === train.segment_id)
+  let x
+  let y
+  if (segment && train.progress !== null && train.progress !== undefined) {
+    const from = stationById.value[train.from]
+    const to = stationById.value[train.to]
+    if (!from || !to) return { x: 0, y: 0 }
+    x = from.x + (to.x - from.x) * train.progress
+    y = from.y + (to.y - from.y) * train.progress
+  } else {
+    const station = stationById.value[train.station_id]
+    if (!station) return { x: 0, y: 0 }
+    x = station.x
+    y = station.y
+  }
+  return { x, y }
+}
+
+function chooseSection(sectionId) {
+  if (suppressMapClick) return
+  selectedSection.value = sectionId
+}
+
+function zoomMap(nextZoom, clientX, clientY) {
+  if (!mapViewport.value) return
+  const rect = mapViewport.value.getBoundingClientRect()
+  const anchorX = clientX === undefined ? rect.width / 2 : clientX - rect.left
+  const anchorY = clientY === undefined ? rect.height / 2 : clientY - rect.top
+  const next = Math.max(0.2, Math.min(2.5, nextZoom))
+  const factor = next / mapZoom.value
+  mapOffset.value = {
+    x: anchorX - (anchorX - mapOffset.value.x) * factor,
+    y: anchorY - (anchorY - mapOffset.value.y) * factor,
+  }
+  mapZoom.value = next
+}
+
+function changeMapZoom(direction) {
+  zoomMap(mapZoom.value * (direction > 0 ? 1.15 : 1 / 1.15))
+}
+
+function zoomMapWithWheel(event) {
+  zoomMap(mapZoom.value * (event.deltaY < 0 ? 1.1 : 1 / 1.1), event.clientX, event.clientY)
+}
+
+function resetMapView() {
+  fitMap()
+}
+
+function fitMap() {
+  if (!mapViewport.value) return
+  const width = Math.max(mapViewport.value.clientWidth, 1360)
+  const height = width * (540 / 1088)
+  const scale = Math.max(0.2, Math.min(1, mapViewport.value.clientWidth / width, mapViewport.value.clientHeight / height))
+  mapZoom.value = scale
+  mapOffset.value = {
+    x: (mapViewport.value.clientWidth - width * scale) / 2,
+    y: (mapViewport.value.clientHeight - height * scale) / 2,
+  }
+}
+
+let panSession = null
+let suppressMapClick = false
+
+function startMapPan(event) {
+  if (event.button !== 0 || event.target.closest('.map-controls')) return
+  panSession = {
+    pointerId: event.pointerId,
+    clientX: event.clientX,
+    clientY: event.clientY,
+    offsetX: mapOffset.value.x,
+    offsetY: mapOffset.value.y,
+    moved: false,
+  }
+  mapPanning.value = true
+  window.addEventListener('pointermove', moveMapPan)
+  window.addEventListener('pointerup', stopMapPan)
+  window.addEventListener('pointercancel', stopMapPan)
+}
+
+function moveMapPan(event) {
+  if (!panSession || event.pointerId !== panSession.pointerId) return
+  const deltaX = event.clientX - panSession.clientX
+  const deltaY = event.clientY - panSession.clientY
+  if (Math.abs(deltaX) + Math.abs(deltaY) > 3) panSession.moved = true
+  if (panSession.moved) {
+    mapOffset.value = { x: panSession.offsetX + deltaX, y: panSession.offsetY + deltaY }
+  }
+}
+
+function stopMapPan(event) {
+  if (!panSession || (event?.pointerId !== undefined && event.pointerId !== panSession.pointerId)) return
+  suppressMapClick = panSession.moved
+  panSession = null
+  mapPanning.value = false
+  window.removeEventListener('pointermove', moveMapPan)
+  window.removeEventListener('pointerup', stopMapPan)
+  window.removeEventListener('pointercancel', stopMapPan)
+  if (suppressMapClick) window.setTimeout(() => { suppressMapClick = false }, 0)
+}
+
+onMounted(() => {
+  stopped = false
+  fitMap()
+  poll()
 })
 
-watch(
-  () => [
-    blockedSegmentIds.value.join(','),
-    reservedByOthers.value.join(','),
-    routeSegmentIds.value.join(','),
-  ],
-  () => {
-    if (mapMode.value === 'google') drawGoogleMap()
-  },
-)
-
-onBeforeUnmount(() => clearGoogleOverlays())
+onBeforeUnmount(() => {
+  stopped = true
+  window.clearTimeout(pollTimer)
+  window.removeEventListener('pointermove', moveMapPan)
+  window.removeEventListener('pointerup', stopMapPan)
+  window.removeEventListener('pointercancel', stopMapPan)
+})
 </script>
 
 <template>
-  <main class="dispatch-main">
-    <header class="dispatch-header">
+  <main class="dispatch-workspace">
+    <header class="dispatch-topline">
       <div>
-        <div class="dispatch-eyebrow">HÀ NỘI · MẠNG LƯỚI MÔ PHỎNG</div>
-        <h2>Điều phối tuyến</h2>
-        <p>Tìm tuyến ngắn nhất, tránh đoạn ray đang khóa hoặc được tàu khác giữ.</p>
+        <p class="dispatch-kicker">MÔ PHỎNG ĐIỀU ĐỘ · VIỆT NAM</p>
+        <h2>Hà Nội <span>—</span> Vinh</h2>
+        <p class="dispatch-subtitle">Theo dõi tàu, phát hiện xung đột và duyệt phương án khi có sự cố.</p>
       </div>
-
-      <div class="map-mode" role="group" aria-label="Chế độ hiển thị mạng lưới">
-        <button
-          type="button"
-          :class="{ active: mapMode === 'schematic' }"
-          :aria-pressed="mapMode === 'schematic'"
-          @click="mapMode = 'schematic'"
-        >
-          <Route :size="16" aria-hidden="true" />
-          Sơ đồ mạng
-        </button>
-        <button
-          type="button"
-          :class="{ active: mapMode === 'google' }"
-          :aria-pressed="mapMode === 'google'"
-          @click="mapMode = 'google'"
-        >
-          <Map :size="16" aria-hidden="true" />
-          Google Maps
-        </button>
+      <div class="dispatch-statuses">
+        <span class="state-chip" :class="state?.running ? 'ok' : 'muted'">
+          <i class="status-dot" />{{ state?.running ? 'Đồng hồ đang chạy' : 'Đồng hồ tạm dừng' }}
+        </span>
+        <span class="state-chip" :class="sensorTone">
+          <i class="status-dot" />ESP {{ state?.sensor?.online ? state.sensor.status : 'offline · dùng mô phỏng' }}
+        </span>
       </div>
     </header>
 
-    <section class="dispatch-stats" aria-label="Tổng quan mạng lưới">
-      <article class="dispatch-stat">
-        <span>Đoạn đường</span>
-        <strong>{{ String(demoSegments.length).padStart(2, '0') }}</strong>
-      </article>
-      <article class="dispatch-stat locked">
-        <span>Bị khóa</span>
-        <strong>{{ String(lockedCount).padStart(2, '0') }}</strong>
-      </article>
-      <article class="dispatch-stat trains">
-        <span>Đoàn tàu</span>
-        <strong>{{ String(demoTrains.length).padStart(2, '0') }}</strong>
-      </article>
+    <div v-if="error" class="dispatch-error" role="alert">{{ error }}</div>
+
+    <section class="dispatch-toolbar" aria-label="Điều khiển mô phỏng">
+      <label class="toolbar-select">
+        <span>Kịch bản</span>
+        <select v-model="selectedScenario" @change="resetDemo">
+          <option v-for="scenario in scenarios" :key="scenario.id" :value="scenario.id">
+            {{ scenario.label }}
+          </option>
+        </select>
+      </label>
+      <div class="clock-controls">
+        <button type="button" class="primary-control" :disabled="busy || state?.running" @click="control('start', state?.speed ?? 30)">
+          Chạy mô phỏng
+        </button>
+        <button type="button" :disabled="busy || !state?.running" @click="control('pause')">Tạm dừng</button>
+        <button type="button" :disabled="busy || state?.running" @click="control('step')">+1 phút</button>
+        <label class="speed-control">
+          <span>Tốc độ</span>
+          <select :value="state?.speed ?? 30" @change="control(state?.running ? 'start' : 'pause', Number($event.target.value))">
+            <option :value="1">1×</option>
+            <option :value="10">10×</option>
+            <option :value="30">30×</option>
+            <option :value="60">60×</option>
+          </select>
+        </label>
+        <button type="button" class="reset-control" :disabled="busy" @click="resetDemo">Đặt lại</button>
+      </div>
+      <div class="sim-clock">
+        <span>GIỜ MÔ PHỎNG</span>
+        <strong>{{ state?.sim_time ?? '—' }}</strong>
+      </div>
     </section>
 
-    <section class="network-panel" aria-labelledby="network-heading">
-      <div class="network-panel-head">
+    <section class="dispatch-metrics" aria-label="Tóm tắt lưu thông">
+      <div><span>Tàu đang chạy</span><strong>{{ String(runningCount).padStart(2, '0') }}<small> / {{ state?.stats?.train_count ?? 0 }}</small></strong></div>
+      <div><span>Đoạn ray đóng</span><strong class="metric-danger">{{ String(state?.stats?.blocked_count ?? 0).padStart(2, '0') }}</strong></div>
+      <div><span>Tàu bị ảnh hưởng</span><strong>{{ String(state?.stats?.affected_count ?? 0).padStart(2, '0') }}</strong></div>
+      <div><span>Tổng trễ trọng số</span><strong>{{ formatMinutes(state?.stats?.weighted_delay_min) }}</strong></div>
+    </section>
+
+    <div class="dispatch-grid">
+      <section class="network-panel" aria-labelledby="network-title">
+        <div class="panel-heading">
+          <div>
+            <p class="panel-kicker">SƠ ĐỒ TUYẾN</p>
+            <h3 id="network-title">{{ state?.network?.name ?? 'Mạng lưới mô phỏng' }}</h3>
+          </div>
+          <div class="legend" aria-label="Chú giải">
+            <span><i class="legend-line normal" />Thông tuyến</span>
+            <span><i class="legend-line proposed" />Phương án</span>
+            <span><i class="legend-line closed" />Đang khóa</span>
+            <span><i class="legend-line slow" />Hạn chế tốc độ</span>
+            <span><i class="legend-line demo" />Đoạn mô phỏng</span>
+          </div>
+        </div>
+
+        <div class="map-toolbar">
+          <div class="map-controls" aria-label="Điều khiển sơ đồ">
+            <button type="button" aria-label="Thu nhỏ sơ đồ" @click="changeMapZoom(-1)">−</button>
+            <output aria-live="polite">{{ mapZoomLabel }}</output>
+            <button type="button" aria-label="Phóng to sơ đồ" @click="changeMapZoom(1)">+</button>
+            <button type="button" class="map-reset" @click="resetMapView">Vừa khung</button>
+          </div>
+          <span class="map-hint">Lăn chuột để phóng/thu · giữ chuột kéo sơ đồ</span>
+        </div>
+
+        <div
+          ref="mapViewport"
+          class="network-viewport"
+          :class="{ panning: mapPanning }"
+          aria-label="Vùng sơ đồ có thể phóng to và kéo"
+          @pointerdown="startMapPan"
+          @wheel.prevent="zoomMapWithWheel"
+        >
+          <div class="network-stage" :style="{ transform: mapTransform }">
+          <svg class="network-svg" viewBox="0 0 1088 540" role="img" aria-label="Sơ đồ ga Hà Nội đến Vinh, tàu và đoạn ray">
+            <g v-for="segment in state?.network?.segments ?? []" :key="segment.id">
+              <line
+                :x1="stationById[segment.from]?.x" :y1="stationById[segment.from]?.y"
+                :x2="stationById[segment.to]?.x" :y2="stationById[segment.to]?.y"
+                :class="['track-line', {
+                  blocked: segment.status === 'blocked',
+                  slow: segment.status === 'slow',
+                  recovery: segment.status === 'recovery_pending',
+                  synthetic: segment.synthetic,
+                  proposed: proposalSegments.has(segment.id),
+                  occupied: segment.occupants?.length,
+                  chosen: selectedSection === segment.id,
+                }]"
+              />
+              <line
+                :x1="stationById[segment.from]?.x" :y1="stationById[segment.from]?.y"
+                :x2="stationById[segment.to]?.x" :y2="stationById[segment.to]?.y"
+                class="track-hit"
+                tabindex="0" role="button"
+                :aria-label="`Chọn đoạn ${stationName(segment.from)} đến ${stationName(segment.to)}`"
+                @click="chooseSection(segment.id)"
+                @keydown.enter.prevent="chooseSection(segment.id)"
+                @keydown.space.prevent="chooseSection(segment.id)"
+              />
+              <text
+                class="segment-label"
+                :x="(stationById[segment.from]?.x + stationById[segment.to]?.x) / 2"
+                :y="(stationById[segment.from]?.y + stationById[segment.to]?.y) / 2 - 10"
+                text-anchor="middle"
+              >{{ segment.length_km }} km</text>
+            </g>
+
+            <g v-for="station in stations" :key="station.id" class="station-node">
+              <circle :cx="station.x" :cy="station.y" :r="station.synthetic ? 9 : 13" :class="{ synthetic: station.synthetic }" />
+              <text :x="station.x" :y="station.y + (station.y < 150 ? -18 : 32)" text-anchor="middle" class="station-label">
+                {{ station.synthetic ? station.name.replace(' · mô phỏng', '') : station.name }}
+              </text>
+              <text :x="station.x" :y="station.y + (station.y < 150 ? -4 : 48)" text-anchor="middle" class="station-km">
+                {{ station.km === null ? 'ĐIỂM GIẢ LẬP' : `${station.km} km` }}
+              </text>
+            </g>
+
+            <g v-for="train in trainMarkers" :key="train.id" class="train-marker" :class="[`kind-${train.kind}`, { focused: train.id === selectedTrainId }]">
+              <line :x1="train.x" :y1="train.y" :x2="train.labelX" :y2="train.labelY" class="train-leader" />
+              <circle :cx="train.x" :cy="train.y" r="6" class="train-dot" />
+              <circle v-if="train.id === selectedTrainId" :cx="train.x" :cy="train.y" r="12" class="train-focus-ring" />
+              <g :transform="`translate(${train.labelX}, ${train.labelY})`">
+                <rect :x="-train.labelWidth / 2" y="-13" :width="train.labelWidth" height="26" rx="7" class="train-pill" />
+                <text y="4" text-anchor="middle" class="train-label">{{ train.name }}</text>
+                <title>{{ train.name }} · {{ train.state }} · {{ train.eta ?? 'đang chờ' }}</title>
+              </g>
+            </g>
+          </svg>
+          </div>
+        </div>
+        <div class="network-caption">
+          <span>{{ state?.scenario?.description }}</span>
+          <span>{{ sourceLabel }}</span>
+        </div>
+      </section>
+
+      <aside class="dispatch-inspector">
+        <section class="inspector-section incident-section" aria-labelledby="incident-title">
+          <div class="section-title-row">
+            <div>
+              <p class="panel-kicker">SỰ CỐ</p>
+              <h3 id="incident-title">Bảo vệ đoạn ray</h3>
+            </div>
+            <span class="incident-count">{{ activeIncidents.length }} đang mở</span>
+          </div>
+          <div class="fault-form">
+            <label>
+              <span>Loại sự cố</span>
+              <select v-model="incidentType">
+                <option value="section_closure">Đoạn ray bị khóa</option>
+                <option value="signal_failure">Lỗi tín hiệu · khóa đoạn</option>
+                <option value="speed_restriction">Hạn chế tốc độ</option>
+              </select>
+            </label>
+            <label>
+              <span>Đoạn ray</span>
+              <select v-model="selectedSection">
+                <option v-for="segment in state?.network?.segments ?? []" :key="segment.id" :value="segment.id">
+                  {{ stationName(segment.from) }} – {{ stationName(segment.to) }}{{ segment.synthetic ? ' · mô phỏng' : '' }}
+                </option>
+              </select>
+            </label>
+            <label>
+              <span>Thời gian khóa</span>
+              <select v-model="faultDuration">
+                <option value="30">30 phút</option>
+                <option value="60">60 phút</option>
+                <option value="120">120 phút</option>
+                <option value="indefinite">Chưa rõ</option>
+              </select>
+            </label>
+            <button type="button" class="fault-button" :disabled="busy" @click="injectFault">Phát lỗi mô phỏng</button>
+          </div>
+          <div class="sensor-readout" :class="sensorTone">
+            <span class="sensor-indicator"><i class="status-dot" />{{ state?.sensor?.online ? `ESP · ${state.sensor.status}` : 'Không có ESP · lỗi thủ công' }}</span>
+            <small>{{ state?.sensor?.message ?? 'Đang tải trạng thái cảm biến…' }}</small>
+          </div>
+          <div v-if="activeIncidents.length" class="incident-list">
+            <article v-for="incident in activeIncidents" :key="incident.id" class="incident-row">
+              <div>
+                <strong>{{ incident.id }} · {{ incident.section_id }}</strong>
+                <span>{{ incident.type === 'speed_restriction' ? 'Hạn chế tốc độ · ' : '' }}{{ incident.detail }}</span>
+              </div>
+              <button
+                type="button" class="text-button"
+                :disabled="busy || (incident.source === 'esp' && !incident.clear_ready)"
+                :title="incident.source === 'esp' && !incident.clear_ready ? 'Cần 5 mẫu NORMAL liên tiếp' : 'Xác nhận đoạn ray đã phục hồi'"
+                @click="resolveIncident(incident.id)"
+              >Xác nhận phục hồi</button>
+            </article>
+          </div>
+        </section>
+
+        <section class="inspector-section proposal-section" aria-labelledby="proposal-title">
+          <div class="section-title-row">
+            <div>
+              <p class="panel-kicker">ĐỀ XUẤT ĐIỀU ĐỘ</p>
+              <h3 id="proposal-title">{{ latestProposal ? latestProposal.id : 'Chưa có phương án' }}</h3>
+            </div>
+            <span v-if="latestProposal" class="proposal-state" :class="latestProposal.status">{{ latestProposal.status }}</span>
+          </div>
+          <template v-if="latestProposal">
+            <p class="proposal-note">{{ latestProposal.note }} Thứ tự xét: {{ latestProposal.order_name }}.</p>
+            <div class="proposal-plans">
+              <article v-for="plan in latestProposal.plans" :key="plan.train_id" class="plan-row" :class="{ selected: plan.train_id === selectedTrainId }">
+                <div class="plan-row-head">
+                  <strong>{{ plan.train_id }}</strong>
+                  <span>{{ plan.action === 'reroute' ? 'Đổi tuyến' : plan.action === 'retime' ? 'Đổi giờ' : 'Chờ an toàn' }}</span>
+                </div>
+                <p>{{ plan.station_ids.map(stationName).join(' → ') || 'Giữ tại ga an toàn' }}</p>
+                <div class="plan-impact">
+                  <span>Đến {{ plan.eta ?? 'chưa xác định' }}</span>
+                  <span>{{ formatDelay(plan.delay_min) }}</span>
+                  <span v-if="plan.extra_km">+{{ plan.extra_km }} km</span>
+                </div>
+                <small>{{ plan.reason }}</small>
+              </article>
+            </div>
+            <div v-if="latestProposal.status === 'pending'" class="proposal-actions">
+              <button type="button" class="primary-control" :disabled="busy" @click="decide(latestProposal.id, 'apply')">Áp dụng trong mô phỏng</button>
+              <button type="button" :disabled="busy" @click="decide(latestProposal.id, 'reject')">Từ chối</button>
+            </div>
+            <div class="score-line">
+              <span>Điểm mục tiêu theo thứ tự: {{ latestProposal.score?.join(' · ') }}</span>
+              <span>Chỉ số demo · thấp hơn tốt hơn</span>
+            </div>
+          </template>
+          <p v-else class="empty-state">Phát một lỗi mô phỏng hoặc kết nối ESP có cảnh báo rung để tạo phương án.</p>
+        </section>
+      </aside>
+    </div>
+
+    <section class="timetable-panel" aria-labelledby="timetable-title">
+      <div class="section-title-row timetable-heading">
         <div>
-          <h3 id="network-heading">Mạng lưới đường ray</h3>
-          <p>Chọn một đoạn ray trên sơ đồ để đóng hoặc mở trong mô phỏng.</p>
+          <p class="panel-kicker">LỊCH VÀ VỊ TRÍ</p>
+          <h3 id="timetable-title">Tàu trong vùng điều độ</h3>
         </div>
-        <div class="network-legend" aria-label="Chú giải">
-          <span><i class="legend-line open" />Thông tuyến</span>
-          <span><i class="legend-line active" />Tuyến đề xuất</span>
-          <span><i class="legend-line closed" />Đang khóa</span>
-        </div>
+        <label class="train-filter">
+          <span>Chọn tàu để theo dõi</span>
+          <select v-model="selectedTrainId">
+            <option v-for="train in trains" :key="train.id" :value="train.id">{{ train.name }}</option>
+          </select>
+        </label>
       </div>
-
-      <div v-show="mapMode === 'schematic'" class="network-canvas">
-        <svg
-          class="network-svg"
-          viewBox="0 0 900 520"
-          role="img"
-          aria-label="Sơ đồ mô phỏng sáu ga và bảy đoạn đường ray"
-        >
-          <g v-for="segment in demoSegments" :key="segment.id">
-            <line
-              :x1="stationById[segment.from].x"
-              :y1="stationById[segment.from].y"
-              :x2="stationById[segment.to].x"
-              :y2="stationById[segment.to].y"
-              :class="[
-                'network-segment',
-                {
-                  selected: routeSegmentIds.includes(segment.id),
-                  blocked: isSegmentBlocked(segment.id),
-                  reserved: isReservedByOther(segment.id),
-                },
-              ]"
-            />
-            <line
-              :x1="stationById[segment.from].x"
-              :y1="stationById[segment.from].y"
-              :x2="stationById[segment.to].x"
-              :y2="stationById[segment.to].y"
-              class="network-segment-hit"
-              role="button"
-              tabindex="0"
-              :aria-label="`${isSegmentBlocked(segment.id) ? 'Mở' : 'Đóng'} đoạn ${segment.from}–${segment.to}`"
-              @click="toggleSegment(segment.id)"
-              @keydown.enter.prevent="toggleSegment(segment.id)"
-              @keydown.space.prevent="toggleSegment(segment.id)"
-            />
-          </g>
-
-          <g v-for="segment in demoSegments.filter((item) => isSegmentBlocked(item.id))" :key="`lock-${segment.id}`">
-            <circle
-              :cx="(stationById[segment.from].x + stationById[segment.to].x) / 2"
-              :cy="(stationById[segment.from].y + stationById[segment.to].y) / 2"
-              r="24"
-              class="blocked-marker"
-              aria-hidden="true"
-            />
-            <path
-              :d="`M ${(stationById[segment.from].x + stationById[segment.to].x) / 2 - 10} ${(stationById[segment.from].y + stationById[segment.to].y) / 2 - 10} l 20 20 m 0 -20 l -20 20`"
-              class="blocked-cross"
-              aria-hidden="true"
-            />
-          </g>
-
-          <g v-for="train in demoTrains" :key="train.id" class="train-marker">
-            <rect
-              :x="train.segmentId === 'CE' ? 402 : 685"
-              :y="train.segmentId === 'CE' ? 418 : 333"
-              width="96"
-              height="56"
-              rx="11"
-              :class="['train-tag', train.id === 'T01' ? 'blue' : 'orange']"
-            />
-            <text
-              :x="train.segmentId === 'CE' ? 450 : 733"
-              :y="train.segmentId === 'CE' ? 453 : 368"
-              class="train-tag-label"
-              text-anchor="middle"
-            >{{ train.id }}</text>
-          </g>
-
-          <g v-for="station in demoStations" :key="station.id" class="station-node">
-            <circle :cx="station.x" :cy="station.y" r="34" />
-            <text :x="station.x" :y="station.y + 8" text-anchor="middle">{{ station.id }}</text>
-            <title>{{ station.name }}</title>
-          </g>
-        </svg>
-      </div>
-
-      <div v-show="mapMode === 'google'" class="google-map-wrap">
-        <div ref="mapElement" class="google-map-canvas" aria-label="Bản đồ Google Maps với mạng ray mô phỏng" />
-        <div v-if="mapsLoading" class="map-message">Đang tải Google Maps…</div>
-        <div v-if="mapsError" class="map-message map-error" role="status">{{ mapsError }}</div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>Tàu</th><th>Loại</th><th>Vị trí hiện tại</th><th>Giờ đến dự kiến</th><th>Trễ</th><th>Trạng thái</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="train in trains" :key="train.id" :class="{ 'row-focused': train.id === selectedTrainId }" @click="selectedTrainId = train.id">
+              <td><strong>{{ train.name }}</strong><small v-if="train.source === 'synthetic'">Mô phỏng</small></td>
+              <td>{{ train.kind === 'express' ? 'Khách nhanh' : train.kind === 'local' ? 'Địa phương' : 'Hàng' }}</td>
+              <td>{{ train.segment_id ? `${stationName(train.from)} → ${stationName(train.to)}` : stationName(train.station_id) }}</td>
+              <td>{{ train.eta ?? 'Chờ mở tuyến' }}</td>
+              <td :class="{ 'delay-value': train.delay_min > 0 }">{{ formatDelay(train.delay_min) }}</td>
+              <td><span class="train-state" :class="train.state">{{ train.state === 'moving' ? 'Đang chạy' : train.state === 'scheduled' ? 'Theo lịch' : train.state === 'waiting' ? 'Đang chờ' : train.state === 'emergency_hold' ? 'Giữ tại đoạn lỗi' : train.state === 'held' ? 'Giữ tại ga' : 'Đã đến' }}</span></td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
-    <section class="route-panel" aria-labelledby="route-heading">
-      <div :class="['route-alert', routeAlertTone]" role="status" aria-live="polite">
-        <AlertTriangle v-if="routeAlertTone !== 'clear'" :size="18" aria-hidden="true" />
-        <CircleCheck v-else :size="18" aria-hidden="true" />
-        <div class="route-alert-copy">
-          <strong>{{ routeAlertTitle }}</strong>
-          <span>R sau lọc: {{ formatRatio(ratio) }} · Ngưỡng: {{ formatThreshold(threshold) }}</span>
-        </div>
-        <span :class="['data-source', online ? 'live' : 'sample']">
-          {{ online ? 'Dữ liệu cảm biến' : 'Số liệu mẫu' }}
-        </span>
+    <section class="event-strip" aria-labelledby="event-title">
+      <div class="event-heading">
+        <p class="panel-kicker">NHẬT KÝ MÔ PHỎNG</p>
+        <h3 id="event-title">Quyết định và sự kiện</h3>
       </div>
-
-      <div class="route-controls">
-        <label>
-          <span>Đoàn tàu</span>
-          <select v-model="selectedTrainId" aria-label="Chọn đoàn tàu">
-            <option v-for="train in demoTrains" :key="train.id" :value="train.id">
-              {{ train.name }}
-            </option>
-          </select>
-        </label>
-        <label>
-          <span>Ga đi</span>
-          <select v-model="originId" aria-label="Chọn ga đi" :disabled="Boolean(currentDispatch)">
-            <option v-for="station in demoStations" :key="station.id" :value="station.id">
-              {{ station.id }} · {{ station.name }}
-            </option>
-          </select>
-        </label>
-        <label>
-          <span>Ga đến</span>
-          <select v-model="destinationId" aria-label="Chọn ga đến" :disabled="Boolean(currentDispatch)">
-            <option v-for="station in demoStations" :key="station.id" :value="station.id">
-              {{ station.id }} · {{ station.name }}
-            </option>
-          </select>
-        </label>
-        <button
-          v-if="!currentDispatch"
-          type="button"
-          class="dispatch-action"
-          :disabled="!suggestedRoute"
-          @click="dispatchSelectedTrain"
-        >
-          <TrainFront :size="17" aria-hidden="true" />
-          Điều phối tàu
-        </button>
-        <button v-else type="button" class="release-action" @click="releaseSelectedTrain">
-          Nhả tuyến {{ selectedTrainId }}
-        </button>
-      </div>
-
-      <div class="route-details">
-        <h3 id="route-heading">Thông tin lộ trình</h3>
-        <div class="route-row">
-          <span>Tuyến ban đầu</span>
-          <strong :class="{ crossed: initialRouteBlocked }">{{ initialRouteText }}</strong>
-        </div>
-        <div class="route-row">
-          <span>{{ currentDispatch ? 'Tuyến đang giữ' : initialRouteBlocked ? 'Tuyến thay thế' : 'Tuyến ngắn nhất' }}</span>
-          <strong class="suggested-route">{{ routeStationText }}</strong>
-        </div>
-        <div class="route-footer">
-          <div class="route-distance">
-            <span>Quãng đường mới</span>
-            <strong>{{ formatDistance(shownRoute?.distanceKm) }}</strong>
-          </div>
-          <div class="conflict-check">
-            <span>Kiểm tra xung đột lịch mẫu</span>
-            <strong :class="selectedRouteConflict || !shownRoute ? 'conflict' : 'safe'">
-              {{ routeStatusText }}
-            </strong>
-          </div>
-        </div>
-        <div class="reservation-note">
-          <span>{{ selectedTrainId }}: {{ currentDispatch ? 'đang giữ các đoạn ray trong tuyến' : 'chưa giữ tuyến' }}</span>
-          <span v-if="reservedByOthers.length">{{ reservedByOthers.length }} đoạn đang được tàu khác giữ</span>
-          <span v-else>Các tuyến được giữ đến khi nhả thủ công</span>
-        </div>
-      </div>
+      <ol>
+        <li v-for="event in state?.events ?? []" :key="event.id">
+          <time>{{ event.time }}</time><span>{{ event.message }}</span>
+        </li>
+      </ol>
     </section>
 
-    <p class="dispatch-disclaimer">
-      Giao diện mô phỏng điều phối, không gửi lệnh đến tàu thật. Dữ liệu mạng ray và đoàn tàu là dữ liệu mẫu.
-    </p>
+    <footer class="dispatch-footnote">
+      <span>Chế độ mô phỏng · không điều khiển tàu, tín hiệu hoặc thiết bị khóa liên động.</span>
+      <span>Đường tránh và năng lực ga là giả định demo. {{ sourceLabel }}</span>
+    </footer>
   </main>
 </template>
 
 <style scoped>
-.dispatch-main {
+.dispatch-workspace {
+  --surface: #111d2e;
+  --surface-raised: #17263a;
+  --line: #2b3b51;
+  --text-soft: #9aadc5;
   display: grid;
-  gap: 14px;
-  min-width: 0;
-}
-
-.dispatch-header {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.dispatch-eyebrow {
-  color: #8ea3bd;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-}
-
-.dispatch-header h2 {
-  margin: 5px 0 0;
-  font-size: clamp(21px, 3vw, 28px);
-  letter-spacing: -0.035em;
-}
-
-.dispatch-header p {
-  margin: 5px 0 0;
-  color: #aab9cb;
-  font-size: 13px;
-}
-
-.map-mode {
-  display: inline-flex;
-  flex: 0 0 auto;
-  gap: 4px;
-  padding: 4px;
-  border: 1px solid #2a3b52;
-  border-radius: 11px;
-  background: #101b2b;
-}
-
-.map-mode button {
-  display: inline-flex;
-  min-height: 38px;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: #9aadc5;
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.map-mode button.active {
-  background: #2143ad;
-  color: #fff;
-}
-
-.dispatch-stats {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.dispatch-stat {
-  display: grid;
-  min-height: 76px;
-  align-content: space-between;
-  gap: 7px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  background: #18263b;
-}
-
-.dispatch-stat span {
-  color: #c2ccda;
-  font-size: 13px;
-}
-
-.dispatch-stat strong {
-  color: #f3f6fb;
-  font-size: 26px;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-}
-
-.dispatch-stat.locked strong {
-  color: #ff7373;
-}
-
-.dispatch-stat.trains strong {
-  color: #60a5fa;
-}
-
-.network-panel,
-.route-panel {
-  min-width: 0;
-  overflow: hidden;
-  border-radius: 11px;
-  background: #18263b;
-}
-
-.network-panel-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
   gap: 18px;
-  padding: 15px 16px 0;
-}
-
-.network-panel-head h3,
-.route-details h3 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 700;
-}
-
-.network-panel-head p {
-  margin: 5px 0 0;
-  color: #91a2b9;
-  font-size: 11px;
-}
-
-.network-legend {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 10px 14px;
-  color: #aebbd0;
-  font-size: 10px;
-}
-
-.network-legend span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-}
-
-.legend-line {
-  width: 20px;
-  height: 0;
-  border-top: 4px solid #718096;
-  border-radius: 5px;
-}
-
-.legend-line.active {
-  border-color: #2dd4a4;
-}
-
-.legend-line.closed {
-  border-color: #ff7373;
-  border-top-style: dashed;
-}
-
-.network-canvas {
-  padding: 4px 8px 8px;
-}
-
-.network-svg {
-  display: block;
-  width: 100%;
-  height: auto;
-  overflow: visible;
-}
-
-.network-segment {
-  stroke: #68788f;
-  stroke-width: 10;
-  stroke-linecap: round;
-  transition: stroke 180ms ease, opacity 180ms ease;
-}
-
-.network-segment.selected {
-  stroke: #2dd4a4;
-  stroke-width: 11;
-  stroke-dasharray: 18 0;
-  animation: route-flow 1.6s linear infinite;
-}
-
-.network-segment.reserved {
-  stroke: #f97316;
-}
-
-.network-segment.blocked {
-  stroke: #ff7373;
-  stroke-width: 10;
-  stroke-dasharray: 16 13;
-}
-
-.network-segment-hit {
-  stroke: transparent;
-  stroke-width: 28;
-  cursor: pointer;
-}
-
-.network-segment-hit:focus-visible {
-  stroke: #ffffff44;
-  outline: none;
-}
-
-.blocked-marker {
-  fill: #e62727;
-  stroke: #18263b;
-  stroke-width: 3;
-  pointer-events: none;
-}
-
-.blocked-cross {
-  fill: none;
-  stroke: #fff;
-  stroke-linecap: round;
-  stroke-width: 5;
-  pointer-events: none;
-}
-
-.station-node circle {
-  fill: #294361;
-  stroke: #a4b4c8;
-  stroke-width: 3;
-}
-
-.station-node text {
-  fill: #f7f9fc;
-  font-size: 29px;
-  font-weight: 600;
-  pointer-events: none;
-}
-
-.train-tag.blue {
-  fill: #2563eb;
-}
-
-.train-tag.orange {
-  fill: #ea580c;
-}
-
-.train-tag-label {
-  fill: #fff;
-  font-size: 22px;
-  font-weight: 600;
-  pointer-events: none;
-}
-
-.google-map-wrap {
-  position: relative;
-  min-height: 340px;
-  margin: 12px;
-  overflow: hidden;
-  border-radius: 9px;
-  background: #111d2e;
-}
-
-.google-map-canvas {
-  width: 100%;
-  height: 420px;
-}
-
-.map-message {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-  background: #111d2ecc;
-  color: #c7d2e2;
-  font-size: 13px;
-  text-align: center;
-}
-
-.map-error {
-  color: #ffb6a9;
-}
-
-.route-panel {
-  padding: 15px 16px 13px;
-}
-
-.route-alert {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
   min-width: 0;
-  padding-bottom: 13px;
-  border-bottom: 1px solid #34465d;
-}
-
-.route-alert.danger {
-  color: #ff7373;
-}
-
-.route-alert.caution {
-  color: #f4c56e;
-}
-
-.route-alert.clear {
-  color: #2dd4a4;
-}
-
-.route-alert-copy {
-  display: grid;
-  min-width: 0;
-  flex: 1;
-  gap: 6px;
-}
-
-.route-alert-copy strong {
-  font-size: 15px;
-}
-
-.route-alert-copy span {
-  color: #c0cada;
-  font-size: 12px;
-}
-
-.data-source {
-  flex: 0 0 auto;
-  font-size: 10px;
-}
-
-.data-source.live {
-  color: #6ee7b7;
-}
-
-.data-source.sample {
-  color: #91a2b9;
-}
-
-.route-controls {
-  display: grid;
-  grid-template-columns: 1.1fr 1fr 1fr auto;
-  align-items: end;
-  gap: 10px;
-  padding: 14px 0;
-  border-bottom: 1px solid #34465d;
-}
-
-.route-controls label {
-  display: grid;
-  min-width: 0;
-  gap: 5px;
-  color: #aab9cb;
-  font-size: 11px;
-}
-
-.route-controls select {
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  height: 38px;
-  border: 1px solid #3b4e68;
-  border-radius: 7px;
-  background: #111d2e;
   color: #e6edf7;
-  padding: 0 9px;
-  font: inherit;
 }
 
-.dispatch-action,
-.release-action {
-  display: inline-flex;
-  min-height: 38px;
+.dispatch-topline,
+.dispatch-statuses,
+.dispatch-toolbar,
+.clock-controls,
+.panel-heading,
+.section-title-row,
+.network-caption,
+.plan-row-head,
+.plan-impact,
+.proposal-actions,
+.score-line,
+.dispatch-footnote {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 7px;
-  border: 0;
-  border-radius: 7px;
-  background: #2253ce;
-  color: white;
-  padding: 0 13px;
-  font: inherit;
-  font-size: 12px;
-  font-weight: 650;
-  white-space: nowrap;
-  cursor: pointer;
 }
 
-.dispatch-action:disabled {
-  background: #46546b;
-  color: #aebbd0;
-  cursor: not-allowed;
-}
-
-.release-action {
-  background: #435168;
-}
-
-.route-details {
-  display: grid;
-  gap: 12px;
-  padding-top: 14px;
-}
-
-.route-details h3 {
-  font-size: 14px;
-}
-
-.route-row {
-  display: grid;
-  gap: 4px;
-}
-
-.route-row span,
-.route-distance span,
-.conflict-check span {
-  color: #c0cada;
-  font-size: 12px;
-}
-
-.route-row strong {
-  color: #d2dae6;
-  font-size: 15px;
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-
-.route-row strong.crossed {
-  color: #91a2b9;
-  text-decoration: line-through;
-}
-
-.route-row strong.suggested-route {
-  color: #2dd4a4;
-  font-size: 17px;
-  font-weight: 700;
-}
-
-.route-footer {
-  display: flex;
-  align-items: end;
+.dispatch-topline,
+.dispatch-toolbar,
+.panel-heading,
+.section-title-row,
+.network-caption,
+.score-line,
+.dispatch-footnote {
   justify-content: space-between;
-  gap: 20px;
-  padding-top: 1px;
 }
 
-.route-distance,
-.conflict-check {
-  display: grid;
-  gap: 4px;
-}
+.dispatch-topline { gap: 20px; padding: 2px 0 4px; }
+.dispatch-topline h2 { margin: 0; font-size: clamp(23px, 3vw, 32px); letter-spacing: -0.04em; }
+.dispatch-topline h2 span { color: #6686a8; font-weight: 400; }
+.dispatch-kicker, .panel-kicker { margin: 0 0 6px; color: #81a2c4; font-size: 10px; font-weight: 700; letter-spacing: .12em; }
+.dispatch-subtitle { margin: 5px 0 0; color: var(--text-soft); font-size: 12px; }
+.dispatch-statuses { gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.state-chip, .incident-count, .proposal-state, .train-state { display: inline-flex; align-items: center; gap: 7px; border-radius: 999px; padding: 6px 9px; background: #1c2b40; color: #c7d4e4; font-size: 10px; white-space: nowrap; }
+.status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.ok { color: #68d7ad !important; }
+.warn { color: #f3c46e !important; }
+.danger { color: #ff8181 !important; }
+.muted { color: #9aadc5 !important; }
+.dispatch-error { border-left: 3px solid #ff8181; padding: 9px 12px; background: #351e2a; color: #ffc1c1; font-size: 12px; }
 
-.route-distance strong {
-  color: #e7edf6;
-  font-size: 17px;
-  font-variant-numeric: tabular-nums;
-}
+.dispatch-toolbar { gap: 16px; min-height: 68px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: #111d2e; }
+.toolbar-select, .speed-control, .fault-form label, .train-filter { display: grid; gap: 5px; color: var(--text-soft); font-size: 10px; }
+.toolbar-select { min-width: 205px; }
+.dispatch-workspace select { height: 33px; min-width: 0; border: 1px solid #354961; border-radius: 6px; background: var(--surface); color: #e6edf7; padding: 0 9px; font: inherit; font-size: 11px; }
+.clock-controls { gap: 7px; flex-wrap: wrap; }
+.dispatch-workspace button { min-height: 34px; border: 1px solid #384c65; border-radius: 6px; background: #1a2a40; color: #dce6f2; padding: 0 11px; font: inherit; font-size: 11px; cursor: pointer; transition: background .16s ease, border-color .16s ease, transform .16s ease; }
+.dispatch-workspace button:hover:not(:disabled) { border-color: #7196bc; background: #223852; }
+.dispatch-workspace button:active:not(:disabled) { transform: translateY(1px); }
+.dispatch-workspace button:disabled { opacity: .48; cursor: not-allowed; }
+.dispatch-workspace .primary-control { border-color: #286c68; background: #15534f; color: #d9fff4; }
+.dispatch-workspace .primary-control:hover:not(:disabled) { background: #1a6b63; }
+.dispatch-workspace .reset-control { margin-left: 2px; }
+.speed-control select { width: 66px; }
+.sim-clock { display: grid; justify-items: end; gap: 2px; flex: 0 0 auto; }
+.sim-clock span { color: #8196ae; font-size: 9px; letter-spacing: .1em; }
+.sim-clock strong { font-size: 21px; font-variant-numeric: tabular-nums; }
 
-.conflict-check {
-  justify-items: end;
-  text-align: right;
-}
+.dispatch-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-bottom: 1px solid var(--line); }
+.dispatch-metrics > div { display: grid; gap: 5px; padding: 7px 14px 11px; border-right: 1px solid var(--line); }
+.dispatch-metrics > div:first-child { padding-left: 0; }
+.dispatch-metrics > div:last-child { border-right: 0; }
+.dispatch-metrics span { color: var(--text-soft); font-size: 10px; }
+.dispatch-metrics strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+.dispatch-metrics strong small { color: #8ca0b8; font-size: 11px; font-weight: 500; }
+.metric-danger { color: #ff8181; }
 
-.conflict-check strong {
-  font-size: 15px;
-  font-weight: 500;
-}
+.dispatch-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+.network-panel, .inspector-section, .timetable-panel, .event-strip { min-width: 0; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); }
+.panel-heading { gap: 16px; padding: 18px 20px 14px; }
+.panel-heading h3, .section-title-row h3, .event-heading h3 { margin: 0; font-size: 14px; font-weight: 650; }
+.panel-heading .panel-kicker, .section-title-row .panel-kicker, .event-heading .panel-kicker { margin-bottom: 3px; }
+.legend { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px 16px; }
+.legend span { display: inline-flex; align-items: center; gap: 7px; color: var(--text-soft); font-size: 11px; white-space: nowrap; }
+.legend-line { display: inline-block; width: 22px; height: 4px; border-radius: 3px; background: #68809a; }
+.legend-line.proposed { background: #65c4ef; }
+.legend-line.closed { background: #f17373; }
+.legend-line.slow { background: #e8b65d; }
+.legend-line.demo { height: 0; border-top: 2px dashed #a78bfa; background: transparent; }
+.map-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 0 20px; border-top: 1px solid #24354a; background: #0e1928; }
+.map-controls { display: flex; align-items: center; gap: 7px; }
+.map-controls button { width: 34px; min-height: 32px; padding: 0; font-size: 17px; }
+.map-controls output { min-width: 48px; color: #d8e3f0; font-size: 11px; font-variant-numeric: tabular-nums; text-align: center; }
+.map-controls .map-reset { width: auto; margin-left: 4px; padding: 0 10px; font-size: 10px; }
+.map-hint { color: #8196ae; font-size: 10px; }
+.network-viewport { height: min(700px, max(540px, calc(100vh - 230px))); overflow: hidden; border-top: 1px solid #24354a; border-bottom: 1px solid #24354a; background: #0c1624; cursor: grab; touch-action: none; }
+.network-viewport.panning { cursor: grabbing; }
+.network-stage { width: max(100%, 1360px); transform-origin: 0 0; user-select: none; }
+.network-viewport:not(.panning) .network-stage { transition: transform .14s ease-out; }
+.network-svg { display: block; width: 100%; height: auto; }
+.track-line { fill: none; stroke: #61758d; stroke-width: 6; stroke-linecap: round; transition: stroke .2s ease, stroke-width .2s ease; }
+.track-line.synthetic { stroke: #9a83e9; stroke-dasharray: 10 8; }
+.track-line.proposed { stroke: #5fc4ef; stroke-width: 8; }
+.track-line.blocked { stroke: #ef7178; stroke-dasharray: 11 7; }
+.track-line.slow { stroke: #e8b65d; stroke-dasharray: 5 5; }
+.track-line.recovery { stroke: #c28a6a; stroke-dasharray: 3 7; }
+.track-line.occupied { stroke: #f6b653; stroke-width: 9; }
+.track-line.chosen:not(.blocked):not(.proposed) { stroke: #b2c3d7; stroke-width: 8; }
+.track-hit { stroke: transparent; stroke-width: 24; cursor: pointer; }
+.segment-label { fill: #8196ad; font-size: 10px; paint-order: stroke; stroke: #0c1624; stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
+.station-node circle { fill: #172b42; stroke: #b3c9dc; stroke-width: 2; }
+.station-node circle.synthetic { fill: #291f49; stroke: #a78bfa; stroke-dasharray: 3 3; }
+.station-label { fill: #e5edf6; font-size: 12px; font-weight: 650; paint-order: stroke; stroke: #0c1624; stroke-width: 4px; stroke-linejoin: round; }
+.station-km { fill: #8196ad; font-size: 9px; letter-spacing: .04em; paint-order: stroke; stroke: #0c1624; stroke-width: 3px; stroke-linejoin: round; }
+.train-pill { fill: #28618c; stroke: #b9e7ff; stroke-width: 1; }
+.kind-local .train-pill { fill: #48715a; stroke: #b3f0c8; }
+.kind-freight .train-pill { fill: #86602e; stroke: #ffe0a6; }
+.train-marker { pointer-events: none; }
+.train-leader { stroke: #91abc1; stroke-width: 1.2; stroke-dasharray: 2 3; opacity: .65; }
+.train-dot { fill: #58c9ee; stroke: #0c1624; stroke-width: 3; }
+.kind-local .train-dot { fill: #78d69b; }
+.kind-freight .train-dot { fill: #f0b65d; }
+.train-label { fill: white; font-size: 10px; font-weight: 750; letter-spacing: .02em; }
+.train-marker.focused .train-pill { fill: #137c85; stroke: #b7fff2; stroke-width: 1.5; }
+.train-focus-ring { fill: #51cfb122; stroke: #55d8bd; stroke-width: 1.6; }
+.network-caption { gap: 12px; padding: 12px 20px 14px; color: var(--text-soft); font-size: 11px; }
+.network-caption span:last-child { text-align: right; }
 
-.conflict-check strong.safe {
-  color: #2dd4a4;
-}
+.dispatch-inspector { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.inspector-section { padding: 18px 20px; }
+.section-title-row { gap: 10px; }
+.incident-count { background: #2a202b; color: #f5a3a3; }
+.fault-form { display: grid; grid-template-columns: 1fr 100px; gap: 9px; margin-top: 13px; }
+.fault-form label:first-child { grid-column: 1 / -1; }
+.fault-form select { width: 100%; }
+.fault-button { grid-column: 1 / -1; border-color: #784545 !important; background: #482a33 !important; color: #ffd4d0 !important; }
+.fault-button:hover:not(:disabled) { background: #60323c !important; }
+.sensor-readout { display: grid; gap: 5px; margin-top: 11px; padding: 9px 10px; border-left: 2px solid #66788c; background: #0e1928; }
+.sensor-readout.ok { border-color: #48c99a; }
+.sensor-readout.warn { border-color: #d8ad59; }
+.sensor-readout.danger { border-color: #e66e74; }
+.sensor-indicator { display: flex; align-items: center; gap: 7px; font-size: 10px; }
+.sensor-readout small { color: var(--text-soft); font-size: 9px; line-height: 1.4; }
+.incident-list { display: grid; gap: 7px; margin-top: 10px; }
+.incident-row { display: grid; gap: 7px; padding-top: 8px; border-top: 1px solid #2a3b50; }
+.incident-row > div { display: grid; gap: 3px; }
+.incident-row strong { color: #ffc4c4; font-size: 10px; }
+.incident-row span { color: var(--text-soft); font-size: 9px; }
+.text-button { justify-self: start; min-height: 27px !important; padding: 0 8px !important; color: #b9d4ff !important; font-size: 9px !important; }
+.proposal-state { text-transform: uppercase; letter-spacing: .05em; }
+.proposal-state.pending { background: #322b1d; color: #f1ca77; }
+.proposal-state.applied { background: #17352f; color: #72ddb6; }
+.proposal-state.rejected { background: #3b2630; color: #ef9ca2; }
+.proposal-note { margin: 10px 0; color: var(--text-soft); font-size: 9px; line-height: 1.45; }
+.proposal-plans { display: grid; gap: 7px; max-height: 300px; overflow-y: auto; }
+.plan-row { padding: 8px 9px; border-left: 2px solid #415a73; background: #0e1928; }
+.plan-row.selected { border-color: #65c4ef; }
+.plan-row-head { justify-content: space-between; gap: 8px; }
+.plan-row-head strong { font-size: 11px; }
+.plan-row-head span, .plan-row small { color: var(--text-soft); font-size: 9px; }
+.plan-row p { margin: 5px 0; color: #c9d7e8; font-size: 9px; line-height: 1.5; }
+.plan-impact { gap: 9px; flex-wrap: wrap; color: #73d9ba; font-size: 9px; }
+.plan-row small { display: block; margin-top: 5px; line-height: 1.4; }
+.proposal-actions { gap: 7px; margin-top: 10px; }
+.proposal-actions button { flex: 1; padding: 0 7px; font-size: 9px; }
+.score-line { gap: 8px; margin-top: 9px; color: #8196ae; font-size: 8px; }
+.score-line span:last-child { text-align: right; }
+.empty-state { margin: 12px 0 4px; color: var(--text-soft); font-size: 10px; line-height: 1.5; }
 
-.conflict-check strong.conflict {
-  color: #ff7373;
-}
+.timetable-panel { padding: 16px 18px 6px; }
+.timetable-heading { padding-bottom: 10px; }
+.train-filter { min-width: 145px; }
+.train-filter select { height: 30px; }
+.table-scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; white-space: nowrap; text-align: left; }
+th { padding: 8px 10px; border-top: 1px solid #2a3b50; color: #8196ae; font-size: 9px; font-weight: 600; }
+td { padding: 9px 10px; border-top: 1px solid #26374b; color: #c5d2e1; font-size: 10px; }
+tbody tr { cursor: pointer; transition: background .14s ease; }
+tbody tr:hover, tbody tr.row-focused { background: #182a3e; }
+td strong { color: #e5edf6; }
+td small { display: block; margin-top: 2px; color: #9a83e9; font-size: 8px; }
+.delay-value { color: #ffc16d; }
+.train-state { padding: 4px 7px; background: #1d2d41; font-size: 8px; }
+.train-state.moving { color: #8bdcff; }
+.train-state.emergency_hold, .train-state.held { background: #402931; color: #ffaaaa; }
+.train-state.waiting { color: #f4ce81; }
 
-.reservation-note {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  border-top: 1px solid #34465d;
-  padding-top: 10px;
-  color: #91a2b9;
-  font-size: 10px;
-}
+.event-strip { display: grid; grid-template-columns: 200px 1fr; gap: 14px; padding: 16px 18px; }
+.event-heading { align-self: start; }
+.event-strip ol { display: grid; gap: 5px; max-height: 122px; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+.event-strip li { display: grid; grid-template-columns: 48px 1fr; gap: 8px; color: #c4d0df; font-size: 9px; line-height: 1.4; }
+.event-strip time { color: #81a2c4; font-variant-numeric: tabular-nums; }
+.dispatch-footnote { gap: 10px; color: #8196ae; font-size: 8px; }
+.dispatch-footnote span:last-child { text-align: right; }
 
-.dispatch-disclaimer {
-  margin: 0;
-  color: #aab9cb;
-  font-size: 11px;
+@media (max-width: 1000px) {
+  .dispatch-inspector { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-
-@keyframes route-flow {
-  to { stroke-dasharray: 18 18; }
+@media (max-width: 700px) {
+  .dispatch-topline, .dispatch-toolbar { align-items: flex-start; flex-direction: column; }
+  .dispatch-statuses { justify-content: flex-start; }
+  .dispatch-toolbar { gap: 11px; }
+  .toolbar-select { width: 100%; }
+  .toolbar-select select { width: 100%; }
+  .clock-controls { width: 100%; }
+  .sim-clock { align-self: flex-end; margin-top: -46px; }
+  .dispatch-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dispatch-metrics > div { border-bottom: 1px solid var(--line); }
+  .dispatch-metrics > div:nth-child(2) { border-right: 0; }
+  .dispatch-metrics > div:nth-child(3) { padding-left: 0; }
+  .panel-heading { align-items: flex-start; flex-direction: column; }
+  .legend { justify-content: flex-start; }
+  .map-toolbar { align-items: flex-start; flex-direction: column; justify-content: center; padding: 10px 14px; }
+  .network-viewport { height: 560px; }
+  .dispatch-inspector { grid-template-columns: minmax(0, 1fr); }
+  .event-strip { grid-template-columns: 1fr; }
+  .dispatch-footnote { align-items: flex-start; flex-direction: column; }
+  .dispatch-footnote span:last-child { text-align: left; }
 }
-
 @media (prefers-reduced-motion: reduce) {
-  .network-segment,
-  .network-segment.selected {
-    animation: none;
-    transition: none;
-  }
-}
-
-@media (max-width: 800px) {
-  .dispatch-header {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .map-mode {
-    width: 100%;
-  }
-
-  .map-mode button {
-    flex: 1;
-  }
-
-  .network-panel-head {
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .network-legend {
-    justify-content: flex-start;
-  }
-
-  .route-controls {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .dispatch-action,
-  .release-action {
-    grid-column: span 2;
-  }
-
-  .google-map-wrap {
-    min-height: 300px;
-  }
-
-  .google-map-canvas {
-    height: 360px;
-  }
-}
-
-@media (max-width: 460px) {
-  .dispatch-main {
-    gap: 10px;
-  }
-
-  .dispatch-header p {
-    font-size: 11px;
-  }
-
-  .dispatch-stat {
-    min-height: 65px;
-    padding: 10px;
-  }
-
-  .dispatch-stat span {
-    font-size: 11px;
-  }
-
-  .dispatch-stat strong {
-    font-size: 23px;
-  }
-
-  .network-panel-head {
-    padding: 13px 12px 0;
-  }
-
-  .network-panel-head p {
-    max-width: 28ch;
-  }
-
-  .network-canvas {
-    padding: 4px 2px 5px;
-  }
-
-  .network-svg {
-    min-height: 210px;
-  }
-
-  .network-legend {
-    gap: 8px;
-  }
-
-  .network-legend span {
-    font-size: 9px;
-  }
-
-  .route-panel {
-    padding: 13px 12px 11px;
-  }
-
-  .route-alert {
-    flex-wrap: wrap;
-  }
-
-  .data-source {
-    width: 100%;
-    padding-left: 27px;
-  }
-
-  .route-footer {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .conflict-check {
-    justify-items: start;
-    text-align: left;
-  }
-
-  .reservation-note {
-    flex-direction: column;
-    gap: 5px;
-  }
+  .dispatch-workspace *, .dispatch-workspace *::before, .dispatch-workspace *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
 }
 </style>
