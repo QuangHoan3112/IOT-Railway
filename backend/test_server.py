@@ -1,11 +1,13 @@
-import os,tempfile,unittest,time,threading,json
+import os,unittest,time,threading,json,uuid
 from pathlib import Path
 from urllib.request import urlopen
 import server
 class PipelineTest(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory();server.DB=Path(self.tmp.name)/'test.db';server.latest=None;server.seen=0;server.effective='OFFLINE';server.missed=0;server.init()
-    def tearDown(self): self.tmp.cleanup()
+        server.DB=Path(__file__).with_name(f'.test-{uuid.uuid4().hex}.db');server.latest=None;server.seen=0;server.effective='OFFLINE';server.missed=0;server.dispatch_engine.reset('fault-ahead');server.init()
+    def tearDown(self):
+        for suffix in ('','-wal','-shm'):
+            Path(str(server.DB)+suffix).unlink(missing_ok=True)
     def sample(self,n,status='NORMAL',boot='test-boot'):
         return dict(device_id='RAILWAY_01',boot_id=boot,sequence=n,a1=1.5,a2=1.2,ratio=.8,filtered_ratio=.8,status=status,sensor1_ok=True,sensor2_ok=True,threshold=.45,min_a1=.3,filter_count=5,window_ms=500,overruns=0)
     def test_pipeline(self):

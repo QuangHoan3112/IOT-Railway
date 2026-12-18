@@ -1,0 +1,89 @@
+{
+  "feature_schema_version": "rg-v2-256-1",
+  "window": 256,
+  "hop": 256,
+  "fs_target_hz": 200,
+  "acceleration_unit": "m/s²",
+  "frequency_unit": "Hz",
+  "power_unit": "(m/s²)²/Hz",
+  "eps": 1e-06,
+  "min_a1": 0.3,
+  "hann": "symmetric",
+  "dc": "per-axis mean",
+  "bands_hz": [
+    [
+      5,
+      20
+    ],
+    [
+      20,
+      45
+    ],
+    [
+      45,
+      80
+    ]
+  ],
+  "features": [
+    "rms1",
+    "rms2",
+    "ratio",
+    "peak1",
+    "peak2",
+    "crest1",
+    "crest2",
+    "dominant_hz_s1",
+    "dominant_hz_s2",
+    "band1_s1",
+    "band1_s2",
+    "band1_ratio",
+    "band2_s1",
+    "band2_s2",
+    "band2_ratio",
+    "band3_s1",
+    "band3_s2"
+  ],
+  "ml_time": [
+    "rms1",
+    "rms2",
+    "ratio",
+    "peak1",
+    "peak2",
+    "crest1",
+    "crest2"
+  ],
+  "ml_fft": [
+    "rms1",
+    "rms2",
+    "ratio",
+    "peak1",
+    "peak2",
+    "crest1",
+    "crest2",
+    "dominant_hz_s1",
+    "dominant_hz_s2",
+    "band1_s1",
+    "band1_s2",
+    "band2_s1",
+    "band2_s2"
+  ],
+  "band3_experimental": true,
+  "sensor_dlpf_hz": 41,
+  "quality": {
+    "min_fs_hz": 180,
+    "max_fs_hz": 220,
+    "min_interval_us": 3500,
+    "max_interval_us": 6500
+  },
+  "ewma": {
+    "alpha": 0.2,
+    "calibration_windows": 60,
+    "mad_floor": 0.02,
+    "warning_deviation": 3,
+    "recovery_deviation": 2,
+    "health_deviation": 6,
+    "warning_windows": 3,
+    "recovery_windows": 4,
+    "provisional": true
+  }
+}
