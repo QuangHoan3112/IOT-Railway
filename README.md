@@ -20,6 +20,8 @@ Mở `http://127.0.0.1:8000`, chọn **Demo** trên thanh đầu trang để th�
 
 ## Tài liệu V1
 
+[Thuật toán V1, backtesting, log XYZ, kiểm thử và hướng dẫn chọn chế độ](docs/V1_ALGORITHM.md). Firmware V1 tiếp tục nằm trong `firmware/Railway_ESP8266/`; dashboard V1 ở `/v1`.
+
 Ứng dụng giám sát mô hình đường ray gồm giao diện Vue 3, backend Python và firmware ESP8266. Hai cảm biến MPU6500 theo dõi rung của mối nối; màn hình điều phối tuyến là mô phỏng. Đây là mô hình thử nghiệm, không phải thiết bị được chứng nhận an toàn đường sắt.
 
 ## Yêu cầu
@@ -69,7 +71,7 @@ Tắt nguồn trước khi đấu hoặc tháo dây. Nối hai MPU6500 song song
 2. Cài ESP8266 Arduino Core nếu máy chưa có.
 3. Chọn board **NodeMCU 1.0 (ESP-12E Module)** và đúng cổng COM/serial đang kết nối.
 4. Upload firmware, rồi mở Serial Monitor ở `115200` baud.
-5. Ghi lại mật khẩu được in ở dòng `Wi-Fi password` và kết nối vào Wi-Fi `Railway-IoT`. Mật khẩu được tạo ngẫu nhiên sau mỗi lần khởi động ESP; đọc lại trên Serial Monitor nếu khởi động lại thiết bị. API cảm biến ở `http://192.168.4.1/api/data`.
+5. Ghi lại mật khẩu được in ở dòng `Wi-Fi password` và kết nối vào Wi-Fi `Railway-IoT`. Mật khẩu được cấu hình trong sketch và in trên Serial Monitor. API cảm biến ở `http://192.168.4.1/api/data`.
 
 Giữ máy chạy backend kết nối vào Wi-Fi `Railway-IoT`. Windows có thể báo mạng này không có Internet; giữ kết nối khi kiểm tra thiết bị. Có thể xác nhận API bằng trình duyệt hoặc:
 
@@ -110,7 +112,7 @@ python server.py
 
 Chế độ này bỏ qua collector ESP; `/api/current` báo offline là bình thường, còn đồng hồ tàu và các lỗi phát thủ công vẫn mô phỏng được. Khi cắm ESP, dừng backend bằng `Ctrl+C`, xóa biến bằng `Remove-Item Env:ESP_URL` rồi chạy lại `python server.py`.
 
-Mở `http://127.0.0.1:8000` để dùng ứng dụng. Kiểm tra `http://127.0.0.1:8000/api/current`; khi phần cứng và Wi-Fi hoạt động, kết quả cần có `"online": true` và một `sample`.
+Mở `http://127.0.0.1:8000/v1` để dùng ứng dụng V1. Kiểm tra `http://127.0.0.1:8000/api/current`; khi phần cứng và Wi-Fi hoạt động, kết quả cần có `"online": true` và một `sample`.
 
 ### Demo điều phối tuyến
 

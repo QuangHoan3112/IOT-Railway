@@ -14,7 +14,7 @@ DB=Path(os.getenv('RAILWAY_DB',str(ROOT/'backend'/'data'/'railway.db')))
 URL=os.getenv('ESP_URL','http://192.168.4.1/api/data').strip()
 ESP_ENABLED=URL.lower() not in {'','off','disabled','none','false','0','simulation'}
 DIST=ROOT/'web'/'dist'
-STATES={'NORMAL','ABNORMAL','NO_VIBRATION','WARMING_UP','SENSOR_ERROR','CLIPPED'}
+STATES={'NORMAL','ABNORMAL','NO_VIBRATION','WARMING_UP','SENSOR_ERROR','CLIPPED','SUSPECT','UNCERTAIN'}
 SENSORS=(('sensor1_ok','S1 (0x68)'),('sensor2_ok','S2 (0x69)'))
 LOCK=threading.RLock()
 DEVICE_LOCK=threading.RLock()
@@ -76,7 +76,11 @@ def ingest(p):
         t=stamp()
         with connect() as c:
             c.execute('INSERT OR IGNORE INTO measurements(boot,seq,time,payload) VALUES(?,?,?,?)',(sample['boot_id'],sample['sequence'],t,json.dumps(sample,allow_nan=False)))
-        latest={**sample,'received_at':t};seen=time.monotonic();transition(sample['status'],sensor_detail(sample,previous))
+        latest={**sample,'received_at':t};seen=time.monotonic()
+        detail=sensor_detail(sample,previous)
+        if 'alarm_active' in sample and sample['alarm_active'] != (previous or {}).get('alarm_active',False):
+            detail += ' Cảnh báo rung đang giữ.' if sample['alarm_active'] else ' Cảnh báo rung đã phục hồi.'
+        transition(sample['status'],detail.strip())
         return True
 
 def snapshot():
@@ -98,7 +102,7 @@ def collector():
                 with opener.open(URL,timeout=1.8) as r: ingest(json.load(r))
         except (OSError,ValueError,TypeError,sqlite3.Error) as e:
             print('Collector:',e,flush=True)
-        if time.monotonic()>=next_v2:
+        if not (latest and latest.get('firmware_version') == 'V1') and time.monotonic()>=next_v2:
             try:
                 with DEVICE_LOCK:
                     frame=device_request(opener,URL,'/api/v2/frame')
@@ -122,7 +126,7 @@ def collector():
                 railguard.status_error=str(e)
                 next_v2=time.monotonic()+2.5
         railguard.status()
-        snapshot();time.sleep(.20)
+        snapshot();time.sleep(.08 if latest and latest.get('firmware_version') == 'V1' else .20)
 
 def history(limit=120):
     with connect() as c:
@@ -172,7 +176,7 @@ class Handler(SimpleHTTPRequestHandler):
             snapshot()
             return self.data(dispatch_engine.state())
         if path=='/api/export.csv':
-            out=io.StringIO();fields=['received_at','boot_id','sequence','a1','a2','ratio','filtered_ratio','status','sensor1_ok','sensor2_ok','window_ms','overruns','threshold','min_a1'];w=csv.DictWriter(out,fieldnames=fields,extrasaction='ignore');w.writeheader()
+            out=io.StringIO();fields=['received_at','boot_id','sequence','a1','a2','ratio','filtered_ratio','status','sensor1_ok','sensor2_ok','window_ms','overruns','threshold','min_a1','firmware_version','algorithm_version','uptime_ms','sampling_rate_hz','actual_sampling_rate_hz','window_size','hop_size','overlap_percent','sample_count','raw_ratio','signal_quality','min_a2','exit_threshold','abnormal_duration_ms','recovery_duration_ms','alarm_active','processing_time_us','missed_samples_total','i2c_errors_s1','i2c_errors_s2','raw_dropped','free_heap'];w=csv.DictWriter(out,fieldnames=fields,extrasaction='ignore');w.writeheader()
             with connect() as c:
                 for row in c.execute('SELECT time,payload FROM measurements ORDER BY id'):w.writerow({**json.loads(row['payload']),'received_at':row['time']})
             return self.send_bytes(out.getvalue().encode('utf-8-sig'),'text/csv; charset=utf-8','railway.csv')

@@ -62,6 +62,7 @@ class DispatchEngine:
                 "message": "Chưa kết nối ESP · có thể phát lỗi mô phỏng.",
             }
             self._sensor_last_sequence = None
+            self._sensor_last_boot = None
             self._sensor_was_online = False
             self.trains = {}
             for service in SERVICES:
@@ -181,14 +182,20 @@ class DispatchEngine:
             sample = snapshot.get("sample") if online else None
             status = sample.get("status", snapshot.get("status", "OFFLINE")) if sample else "OFFLINE"
             sequence = sample.get("sequence") if sample else None
+            alarm_active = bool(sample and sample.get("alarm_active") is True)
             previous_online = self._sensor_was_online
             self._sensor_was_online = online
             self.sensor.update({"online": online, "status": status, "sequence": sequence})
 
-            is_new_sample = sequence is not None and sequence != self._sensor_last_sequence
+            boot = sample.get("boot_id") if sample else None
+            is_new_sample = sequence is not None and (sequence != self._sensor_last_sequence or boot != self._sensor_last_boot)
             if is_new_sample:
+                if boot != self._sensor_last_boot:
+                    self.sensor["normal_streak"] = 0
+                    self.sensor["clear_ready"] = False
                 self._sensor_last_sequence = sequence
-                if status == "NORMAL":
+                self._sensor_last_boot = boot
+                if status == "NORMAL" and not alarm_active:
                     self.sensor["normal_streak"] += 1
                     if self.sensor["normal_streak"] >= 5:
                         self.sensor["clear_ready"] = True
@@ -196,8 +203,13 @@ class DispatchEngine:
                     self.sensor["normal_streak"] = 0
                     self.sensor["clear_ready"] = False
 
-                if status in ("ABNORMAL", "SENSOR_ERROR", "CLIPPED"):
-                    kind = "vibration_anomaly" if status == "ABNORMAL" else "sensor_quality"
+                if sample.get("firmware_version") == "V1" and not self.sensor["clear_ready"]:
+                    for incident in self.incidents:
+                        if incident["source"] == "esp" and incident["status"] == "active":
+                            incident["clear_ready"] = False
+
+                if alarm_active or status in ("ABNORMAL", "SENSOR_ERROR", "CLIPPED"):
+                    kind = "vibration_anomaly" if alarm_active or status == "ABNORMAL" else "sensor_quality"
                     self._create_incident(
                         MONITORED_SECTION_ID,
                         kind,

@@ -40,8 +40,20 @@ const statusInfo = {
   ],
   WARMING_UP: [
     'CẦN LƯU Ý',
-    'Đang thu đủ 5 cửa sổ hợp lệ.',
+    'Đang thu đủ dữ liệu rung hợp lệ.',
     'Duy trì nguồn rung ổn định.',
+    'amber',
+  ],
+  SUSPECT: [
+    'NGHI NGỜ BẤT THƯỜNG',
+    'Tỷ số truyền rung thấp, đang xác nhận thời gian duy trì.',
+    'Theo dõi mối nối.',
+    'amber',
+  ],
+  UNCERTAIN: [
+    'CHƯA THỂ ĐÁNH GIÁ',
+    'Nguồn rung chưa đủ hoặc thời gian lấy mẫu không hợp lệ.',
+    'Kiểm tra nguồn rung và chất lượng dữ liệu.',
     'amber',
   ],
   SENSOR_ERROR: [
@@ -91,8 +103,10 @@ const statusMeta = computed(() => statusInfo[status.value])
 const sample = computed(() =>
   snapshot.value.online ? snapshot.value.sample : null,
 )
-const statusTone = computed(() => statusMeta.value[3])
+const alarmActive = computed(() => sample.value?.alarm_active === true)
+const statusTone = computed(() => alarmActive.value ? 'red' : statusMeta.value[3])
 const statusIcon = computed(() => {
+  if (alarmActive.value) return ShieldAlert
   if (status.value === 'NORMAL') return ShieldCheck
   if (status.value === 'ABNORMAL') return ShieldAlert
   if (status.value === 'OFFLINE') return WifiOff
@@ -103,12 +117,28 @@ const faultSensors = computed(() =>
     .filter(([key]) => sample.value?.[key] === false)
     .map(([, label]) => label),
 )
-const statusMessage = computed(() => {
+const qualityMessage = computed(() => {
   if (status.value !== 'SENSOR_ERROR') return statusMeta.value[1]
   if (faultSensors.value.length) {
     return `ESP8266 báo lỗi cảm biến: ${faultSensors.value.join(', ')}.`
   }
   return 'ESP8266 báo lỗi cảm biến nhưng chưa xác định được cảm biến.'
+})
+const statusMessage = computed(() => {
+  const current = sample.value
+  if (!alarmActive.value || !current) return qualityMessage.value
+  if (current.signal_quality === 'VALID' && Number.isFinite(current.ratio) && Number.isFinite(current.exit_threshold)) {
+    if (current.ratio >= current.exit_threshold) {
+      return `R đã đạt ngưỡng phục hồi ${current.exit_threshold}. Đang xác nhận rung ổn định (${current.recovery_duration_ms ?? 0} ms). Cảnh báo đang giữ đến khi xác nhận xong.`
+    }
+    if (current.ratio >= current.threshold) {
+      return `R nằm trong vùng giữ trạng thái (${current.threshold} đến dưới ${current.exit_threshold}). Cần R đạt ngưỡng phục hồi để tắt cảnh báo.`
+    }
+  }
+  if (status.value === 'NO_VIBRATION') {
+    return `Chưa đủ rung nguồn A1 (tối thiểu ${current.min_a1 ?? 0.3} m/s²) để xác nhận phục hồi. Cảnh báo trước đó vẫn đang giữ.`
+  }
+  return qualityMessage.value + (status.value !== 'ABNORMAL' ? ' Cảnh báo bất thường vẫn đang giữ.' : '')
 })
 const statusAction = computed(() => {
   if (status.value !== 'SENSOR_ERROR') return statusMeta.value[2]
@@ -137,9 +167,11 @@ const metricCards = computed(() => [
     color: statusTone.value,
   },
   {
-    title: 'R sau lọc trung vị',
+    title: sample.value?.algorithm_version ? 'R dùng xác nhận' : 'R sau lọc trung vị',
     value: sample.value?.filtered_ratio,
-    unit: `Ngưỡng ${sample.value?.threshold ?? '—'}`,
+    unit: Number.isFinite(sample.value?.exit_threshold)
+      ? `Báo: R < ${sample.value.threshold} · Phục hồi: R ≥ ${sample.value.exit_threshold}`
+      : `Ngưỡng ${sample.value?.threshold ?? '—'}`,
     color: statusTone.value,
   },
 ])
@@ -214,7 +246,7 @@ async function poll() {
     }
   }
 
-  if (!stopped) pollTimer = setTimeout(poll, 350)
+  if (!stopped) pollTimer = setTimeout(poll, sample.value?.firmware_version === 'V1' ? 150 : 350)
 }
 
 function toggleFullscreen() {
@@ -518,7 +550,15 @@ onBeforeUnmount(() => {
             <div><span>Sequence</span><strong>{{ sample?.sequence ?? '—' }}</strong></div>
             <div><span>Cửa sổ (ms)</span><strong>{{ sample?.window_ms ?? '—' }}</strong></div>
             <div><span>Overruns</span><strong>{{ sample?.overruns ?? '—' }}</strong></div>
-            <div><span>Mẫu bộ lọc</span><strong>{{ sample?.filter_count ?? 0 }}/5</strong></div>
+            <template v-if="sample?.algorithm_version">
+              <div><span>Chất lượng tín hiệu</span><strong>{{ sample.signal_quality ?? '—' }}</strong></div>
+              <div><span>Ngưỡng kích hoạt</span><strong>{{ formatNumber(sample.threshold) }}</strong></div>
+              <div><span>Ngưỡng phục hồi</span><strong>{{ formatNumber(sample.exit_threshold) }}</strong></div>
+              <div><span>Duy trì bất thường (ms)</span><strong>{{ sample.abnormal_duration_ms ?? '—' }}</strong></div>
+              <div><span>Duy trì phục hồi (ms)</span><strong>{{ sample.recovery_duration_ms ?? '—' }}</strong></div>
+              <div><span>Cảnh báo đang giữ</span><strong :class="alarmActive ? 'red' : 'green'">{{ alarmActive ? 'Có' : 'Không' }}</strong></div>
+            </template>
+            <div v-else><span>Mẫu bộ lọc</span><strong>{{ sample?.filter_count ?? 0 }}/5</strong></div>
             <div>
               <span>Mẫu bỏ lỡ (phiên backend)</span>
               <strong>{{ snapshot.missed_samples ?? 0 }}</strong>

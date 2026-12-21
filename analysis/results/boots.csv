@@ -1,0 +1,16 @@
+boot_id,group,rows,sensor_error,clipped,max_overruns
+38ab9a-e1ae9173-c7a2d891,legacy-compatible,1735,8,2,4.0
+38ab9a-3be11126-9c05bf7a,legacy-compatible,479,0,1,3.0
+38ab9a-5dec924c,other-or-unknown,146,98,0,22.0
+38ab9a-6eb41911,other-or-unknown,109,0,25,51.0
+38ab9a-1717e0b9,other-or-unknown,441,5,36,28.0
+38ab9a-1fed8ce1,other-or-unknown,341,127,0,166.0
+38ab9a-52926a05,other-or-unknown,280,102,0,126.0
+38ab9a-4972ec19,other-or-unknown,25,6,0,517.0
+38ab9a-92c7bbf7,other-or-unknown,72,31,0,187.0
+38ab9a-e547bd71,other-or-unknown,81,45,0,470.0
+38ab9a-650b5557,other-or-unknown,12,1,0,533.0
+38ab9a-49985d58,other-or-unknown,168,84,0,1165.0
+38ab9a-e21d0afa-7d4c09ea,legacy-compatible,174,9,0,3.0
+38ab9a-41a97b2b,other-or-unknown,14,7,0,653.0
+38ab9a-7e891155-8e5f3c45,legacy-compatible,1422,379,12,3.0

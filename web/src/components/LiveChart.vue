@@ -22,8 +22,14 @@ function updateChart() {
   const rows = props.rows
   const keys = props.kind === 'rms'
     ? ['a1', 'a2']
-    : ['ratio', 'filtered_ratio', 'threshold']
+    : ['ratio', 'filtered_ratio', 'threshold', 'exit_threshold']
 
+  if (props.kind === 'ratio') {
+    const hasRecovery = rows.some(row => Number.isFinite(row.exit_threshold))
+    chart.data.datasets[1].label = rows.some(row => row.algorithm_version) ? 'R dùng xác nhận' : 'R trung vị'
+    chart.data.datasets[2].label = hasRecovery ? 'Ngưỡng kích hoạt' : 'Ngưỡng'
+    chart.data.datasets[3].hidden = !hasRecovery
+  }
   chart.data.labels = rows.map((row) =>
     new Date(row.received_at).toLocaleTimeString('vi-VN'),
   )
@@ -46,7 +52,8 @@ function createChart() {
     : [
         ['R tức thời', '#60a5fa'],
         ['R trung vị', '#34d399'],
-        ['Ngưỡng', '#fbbf24'],
+        ['Ngưỡng kích hoạt', '#fbbf24'],
+        ['Ngưỡng phục hồi', '#a78bfa'],
       ]
 
   chart = new Chart(canvas.value, {
@@ -60,7 +67,7 @@ function createChart() {
         borderWidth: 1.8,
         pointRadius: 0,
         spanGaps: false,
-        borderDash: props.kind === 'ratio' && index === 2 ? [5, 4] : [],
+        borderDash: props.kind === 'ratio' && index >= 2 ? [5, 4] : [],
       })),
     },
     options: {
