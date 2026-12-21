@@ -376,9 +376,11 @@ void setup() {
   bootToken = os_random(); bootId = String(ESP.getChipId(), HEX) + "-" + String(bootToken, HEX);
   WiFi.mode(WIFI_AP);
   IPAddress ip(192,168,4,1); WiFi.softAPConfig(ip,ip,IPAddress(255,255,255,0));
-  char password[17]; snprintf(password,sizeof(password),"%08lx%08lx",(unsigned long)os_random(),(unsigned long)os_random());
-  WiFi.softAP("Railway-IoT",password);
-  Serial.printf("RailGuard V2\nWi-Fi SSID: Railway-IoT\nWi-Fi password: %s\n",password);
+  const char* password = "1234567812345678";
+  WiFi.softAP("Railway-IoT", password);
+  Serial.println("RailGuard V3");
+  Serial.println("Wi-Fi SSID: Railway-IoT");
+  Serial.println("Wi-Fi password: 1234567812345678");
   ready1 = initMPU(S1); ready2 = initMPU(S2);
   delay(100);
   LittleFSConfig cfg; cfg.setAutoFormat(false); LittleFS.setConfig(cfg); fsReady = LittleFS.begin();
