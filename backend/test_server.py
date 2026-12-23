@@ -4,7 +4,7 @@ from urllib.request import urlopen
 import server
 class PipelineTest(unittest.TestCase):
     def setUp(self):
-        server.DB=Path(__file__).with_name(f'.test-{uuid.uuid4().hex}.db');server.latest=None;server.seen=0;server.effective='OFFLINE';server.missed=0;server.dispatch_engine.reset('fault-ahead');server.init()
+        server.DB=Path(__file__).with_name(f'.test-{uuid.uuid4().hex}.db');server.latest=None;server.seen=0;server.effective='OFFLINE';server.missed=0;server.init()
     def tearDown(self):
         for suffix in ('','-wal','-shm'):
             Path(str(server.DB)+suffix).unlink(missing_ok=True)

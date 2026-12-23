@@ -12,8 +12,8 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.svg'],
       manifest: {
-        name: 'RailGuard V2',
-        short_name: 'RailGuard',
+        name: 'Railway Monitor',
+        short_name: 'Railway',
         description: 'Giám sát cảm biến và trạng thái mối nối đường ray.',
         lang: 'vi',
         start_url: '/',

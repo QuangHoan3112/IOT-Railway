@@ -9,7 +9,6 @@
     "setup:ui": "npx --yes shadcn-vue@latest add card button badge alert --yes"
   },
   "dependencies": {
-    "@lucide/vue": "^1.84.0",
     "@vueuse/core": "^15.1.0",
     "chart.js": "^4.4.0",
     "class-variance-authority": "^0.7.1",

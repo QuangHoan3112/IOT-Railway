@@ -2,7 +2,7 @@
 
 ## Phạm vi và cách chạy
 
-Firmware vẫn là `firmware/Railway_ESP8266/Railway_ESP8266.ino`. Dashboard V1 truy cập tại `/v1`. Tất cả chế độ sau đều thuộc V1, dùng chung 2 MPU6500, NodeMCU ESP8266, 200 Hz, ±4 g, hệ số 9,80665/8192 m/s²/LSB, DLPF 41 Hz và bus I²C 100 kHz. Bản đối chứng chính là commit `21dea8a` của repo trước nâng cấp. Mã nguồn firmware ban đầu cũng được lưu ở `analysis/reference/Railway_ESP8266_original.ino.txt`.
+Firmware V1 nằm tại `firmware/Railway_ESP8266/Railway_ESP8266.ino`; dashboard V1 mở mặc định tại `/`. Tất cả chế độ sau đều thuộc V1, dùng chung 2 MPU6500, NodeMCU ESP8266, 200 Hz, ±4 g, hệ số 9,80665/8192 m/s²/LSB, DLPF 41 Hz và bus I²C 100 kHz. Bản đối chứng chính là commit `21dea8a` của repo trước nâng cấp. Mã nguồn firmware ban đầu cũng được lưu ở `analysis/reference/Railway_ESP8266_original.ino.txt`.
 
 | Chế độ | Cửa sổ | Bước | Xác nhận bất thường | Phục hồi |
 |---|---:|---:|---|---|
@@ -105,7 +105,7 @@ g++ -std=c++11 -O2 -Wall -Wextra tests/v1_algorithm_test.cpp -o v1_algorithm_tes
 .\v1_algorithm_test.exe
 python tests/test_v1_analysis.py
 cd backend
-python -m unittest -v test_server test_dispatch
+python -m unittest -v test_server
 ```
 
 C++ kiểm tra tính toán RMS với gia tốc DC, biên ADC, ring đẩy mẫu cũ, các trạng thái cả ba chế độ, hysteresis, lỗi, clip, mất deadline, giữ alarm và phục hồi, wrap micros. Python kiểm tra phân nhóm, mất sequence, CRC gói raw và API/SQLite.
