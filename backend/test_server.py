@@ -4,7 +4,7 @@ from urllib.request import urlopen
 import server
 class PipelineTest(unittest.TestCase):
     def setUp(self):
-        server.DB=Path(__file__).with_name(f'.test-{uuid.uuid4().hex}.db');server.latest=None;server.seen=0;server.effective='OFFLINE';server.missed=0;server.dispatch_engine.reset('fault-ahead');server.init()
+        server.DB=Path(__file__).with_name(f'.test-{uuid.uuid4().hex}.db');server.latest=None;server.seen=0;server.effective='OFFLINE';server.missed=0;server.init()
     def tearDown(self):
         for suffix in ('','-wal','-shm'):
             Path(str(server.DB)+suffix).unlink(missing_ok=True)
@@ -54,6 +54,16 @@ class PipelineTest(unittest.TestCase):
         bad=self.sample(1,'SENSOR_ERROR');bad['sensor2_ok']=0
         self.assertFalse(server.ingest(bad))
         self.assertIsNone(server.snapshot()['sample'])
+    def test_v1_states_and_alarm_latch(self):
+        for seq, state, alarm in [(1,'SUSPECT',False),(2,'ABNORMAL',True),(3,'UNCERTAIN',True),(4,'NORMAL',False)]:
+            frame=self.sample(seq,state)
+            frame.update(firmware_version='V1',algorithm_version='sliding',alarm_active=alarm,hop_size=25)
+            self.assertTrue(server.ingest(frame))
+            snapshot=server.snapshot()
+            self.assertEqual(snapshot['status'],state)
+            self.assertEqual(snapshot['sample']['alarm_active'],alarm)
+        self.assertEqual(len(server.history()),4)
+        self.assertIn('hop_size',server.history()[-1])
     def test_http(self):
         server.ingest(self.sample(1));http=server.ThreadingHTTPServer(('127.0.0.1',0),server.Handler);t=threading.Thread(target=http.serve_forever,daemon=True);t.start()
         try:

@@ -1,0 +1,11 @@
+group,method,observed_runs_with_alarm,alarm_entries,classified_windows,classified_pct,classified_ratio_pct,observed_latency_median_ms,state_transitions
+legacy-compatible,Median 5,14,14,86,2.53,23.5,2500.0,184
+legacy-compatible,Median 3,30,30,160,4.71,43.72,1500.0,210
+legacy-compatible,Consecutive,36,38,294,8.65,80.33,1000.0,221
+legacy-compatible,EWMA,65,66,366,10.77,100.0,500.0,172
+legacy-compatible,Hysteresis + consecutive,43,32,304,8.94,83.06,1000.0,307
+other-or-unknown,Median 5,2,2,62,5.53,24.41,2500.0,58
+other-or-unknown,Median 3,4,4,111,9.89,43.7,1500.0,76
+other-or-unknown,Consecutive,7,7,239,21.3,94.09,1000,57
+other-or-unknown,EWMA,12,12,254,22.64,100.0,500.0,45
+other-or-unknown,Hysteresis + consecutive,8,6,240,21.39,94.49,1000.0,79

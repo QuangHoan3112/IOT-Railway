@@ -1,0 +1,31 @@
+{
+  "total_rows": 5499,
+  "reported_status": {
+    "NO_VIBRATION": 3583,
+    "WARMING_UP": 812,
+    "ABNORMAL": 76,
+    "SENSOR_ERROR": 902,
+    "CLIPPED": 76,
+    "NORMAL": 50
+  },
+  "groups": {
+    "legacy-compatible": {
+      "rows": 3810,
+      "non_sensor_error": 3414,
+      "non_error_unclipped": 3399,
+      "ratio_windows": 366,
+      "observed_runs": 141,
+      "runs_under_5": 118,
+      "a1_low_a2_high": 106
+    },
+    "other-or-unknown": {
+      "rows": 1689,
+      "non_sensor_error": 1183,
+      "non_error_unclipped": 1122,
+      "ratio_windows": 254,
+      "observed_runs": 99,
+      "runs_under_5": 86,
+      "a1_low_a2_high": 10
+    }
+  }
+}
